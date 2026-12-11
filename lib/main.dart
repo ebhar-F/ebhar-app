@@ -195,8 +195,7 @@ class BankSmsGovernanceParser {
     }
 
     // 4. استخراج اسم المتجر أو المستفيد بدقة (مع تجنب التقاط "مبلغ" كحرف "لـ" أو "من")
-    final lines = text.split(RegExp(r'[
-]+'));
+    final lines = text.split(RegExp(r'[\r\n]+'));
     for (var line in lines) {
       final trimmedLine = line.trim();
       if (trimmedLine.startsWith('من ') || trimmedLine.startsWith('من:')) {
@@ -221,8 +220,7 @@ class BankSmsGovernanceParser {
     // إذا لم يُعثر في بداية الأسطر، نبحث بحدود كلمات واضحة (Word Boundaries)
     if (desc.isEmpty) {
       final descMatch = RegExp(
-        r'(?:^|\s)(?:لدى|إلى|الى|لـ|المستفيد)\s*[:\-]?\s*([^
-\*]+)',
+        r'(?:^|\s)(?:لدى|إلى|الى|لـ|المستفيد)\s*[:\-]?\s*([^\n\r\*]+)',
       ).firstMatch(text);
       if (descMatch != null) {
         desc = descMatch.group(1)?.trim() ?? '';
@@ -231,8 +229,7 @@ class BankSmsGovernanceParser {
 
     // إذا كانت حوالة واردة ولم يُستخرج الاسم بعد، نبحث بعد كلمة "من "
     if (desc.isEmpty && mType == 'دخل') {
-      final fromMatch = RegExp(r'(?:^|\s)من\s+([^
-\*]+)').firstMatch(text);
+      final fromMatch = RegExp(r'(?:^|\s)من\s+([^\n\r\*]+)').firstMatch(text);
       if (fromMatch != null) {
         final cand = fromMatch.group(1)?.trim() ?? '';
         if (!cand.startsWith('حساب') && !cand.startsWith('بطاقة')) {

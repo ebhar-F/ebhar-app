@@ -117,29 +117,14 @@ class ParsedBankResult {
 }
 
 class BankSmsGovernanceParser {
-  /// تقسيم النص المنسوخ إلى رسائل بنكية مستقلة عند لصق عدة رسائل معاً
+  /// تقسيم النص المنسوخ إلى رسائل بنكية مستقلة بدقة عالية دون دمج المتتالية
   static List<String> splitMultipleSms(String rawText) {
     final cleaned = rawText.trim();
     if (cleaned.isEmpty) return [];
 
-    // 1. إذا كان هناك سطر فارغ مزدوج يفصل الرسائل (النمط الأكثر شيوعاً عند النسخ من تطبيق الرسائل)
-    final doubleNewlineBlocks = cleaned
-        .split(RegExp(r'\n\s*\n+'))
-        .map((e) => e.trim())
-        .where((e) => e.isNotEmpty)
-        .toList();
-
-    if (doubleNewlineBlocks.length > 1) {
-      // التحقق من أن كل كتلة تحتوي على مبلغ أو دلالة بنكية وليست مجرد سطور من نفس الرسالة
-      final validBlocks = doubleNewlineBlocks.where((b) => RegExp(r'[0-9]+(?:\.[0-9]+)?').hasMatch(b)).toList();
-      if (validBlocks.length > 1) {
-        return validBlocks;
-      }
-    }
-
-    // 2. التقسيم الذكي بناءً على بدايات الرسائل البنكية السعودية المعروفة
+    // 1. التقسيم الذكي عند كل بداية رسالة بنكية (يدعم الأخطاء الإملائية الشائعة مثل "فيبطاقة")
     final starterRegex = RegExp(
-      r'(?:^|\n)(?=(?:\[[^\]]+\]\s*)?(?:شراء|عملية شراء|عملية مدى|مدى|حوالة واردة|حوالة صادرة|حوالة داخلية|حوالة محلية|حوالة سريعة|إيداع|ايداع|سداد|عكس عملية|عكس عمليه|استرداد|إسترداد|استرجاع|كاش باك|Purchase|POS|Transfer|Refund|Reversal|Alinma|AlRajhi|SNB|AlBilad|BSF))',
+      r'(?:^|\n)\s*(?=(?:\[[^\]]+\]\s*)?(?:في\s*بطاقة\s*ائتمانية|فيبطاقة\s*ائتمانية|بطاقة\s*ائتمانية\s*استرجاع|شراء[\-\s]*POS|شراء\s*عبر|شراء|عملية\s*شراء|عملية\s*مدى|مدى|حوالة\s*واردة|حوالة\s*صادرة|حوالة\s*داخلية|حوالة\s*محلية|حوالة\s*سريعة|إيداع|ايداع|سداد\s*فاتورة|سداد|عكس\s*عملية|عكس\s*عمليه|استرداد|إسترداد|استرجاع|كاش\s*باك|Purchase|POS|Transfer|Refund|Reversal|Alinma|AlRajhi|SNB|AlBilad|BSF))',
       caseSensitive: false,
     );
 
@@ -151,6 +136,17 @@ class BankSmsGovernanceParser {
 
     if (parts.length > 1) {
       return parts;
+    }
+
+    // 2. احتياطي: التقسيم بالأسطر الفارغة المزدوجة إن وجدت
+    final doubleNewlineBlocks = cleaned
+        .split(RegExp(r'\n\s*\n+'))
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty && RegExp(r'[0-9]+(?:\.[0-9]+)?').hasMatch(e))
+        .toList();
+
+    if (doubleNewlineBlocks.length > 1) {
+      return doubleNewlineBlocks;
     }
 
     return [cleaned];
@@ -191,7 +187,7 @@ class BankSmsGovernanceParser {
     // 1. استخراج المبلغ بدقة وتجنب التباس "الصرف المتبقي" أو "الرصيد"
     final amtRegexes = [
       RegExp(r'(?:مبلغ|بمبلغ|بقيمة)\s*[:\-]?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:SAR|ر\.س)?', caseSensitive: false),
-      RegExp(r'(?:بـ|ب)\s*([0-9]+(?:\.[0-9]+)?)\s*(?:SAR|ر\.س)', caseSensitive: false),
+      RegExp(r'(?:^|\s)بـ?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:SAR|ر\.س)', caseSensitive: false),
       RegExp(r'([0-9]+(?:\.[0-9]+)?)\s*(?:SAR|ر\.س)', caseSensitive: false),
     ];
     for (var reg in amtRegexes) {
@@ -253,7 +249,7 @@ class BankSmsGovernanceParser {
       pMethod = 'بطاقة مدى';
     }
 
-    // 4. استخراج اسم المتجر أو المستفيد بدقة
+    // 4. استخراج اسم المتجر أو المستفيد بدقة (بما في ذلك صيغة ل1403* جمعية البر)
     final lines = text.split(RegExp(r'[\r\n]+'));
     for (var line in lines) {
       final trimmedLine = line.trim();
@@ -270,9 +266,20 @@ class BankSmsGovernanceParser {
           trimmedLine.startsWith('المستفيد')) {
         desc = trimmedLine.replaceFirst(RegExp(r'^(?:إلى|الى|لـ|المستفيد)[:\s]+'), '').trim();
         break;
+      } else if (RegExp(r'^ل\d{4}\*+\s+').hasMatch(trimmedLine)) {
+        // مثال: ل1403* جمعية البر بالأحساء
+        desc = trimmedLine.replaceFirst(RegExp(r'^ل\d{4}\*+\s+'), '').trim();
+        break;
       } else if (trimmedLine.startsWith('لدى ') || trimmedLine.startsWith('لدى:')) {
         desc = trimmedLine.replaceFirst(RegExp(r'^لدى[:\s]+'), '').trim();
         break;
+      }
+    }
+
+    if (desc.isEmpty) {
+      final transferToAccMatch = RegExp(r'(?:^|\s)ل\d{4}\*+\s+([^\n\r]+)').firstMatch(text);
+      if (transferToAccMatch != null) {
+        desc = transferToAccMatch.group(1)?.trim() ?? '';
       }
     }
 
@@ -320,8 +327,8 @@ class BankSmsGovernanceParser {
     }
 
     // 5. استخراج آخر 4 أرقام للبطاقة والحساب بشكل مستقل
-    final cardExplicit = RegExp(r'(?:بطاقة|Card)\s*(?:\*+|\d*\*+)?([0-9]{4})', caseSensitive: false).firstMatch(text);
-    final accExplicit = RegExp(r'(?:حساب|Account)\s*(?:\*+|\d*\*+)?([0-9]{4})', caseSensitive: false).firstMatch(text);
+    final cardExplicit = RegExp(r'(?:بطاقة|إئتمانية|ائتمانية|Card)\s*(?:\*+|\d*\*+)?([0-9]{4})', caseSensitive: false).firstMatch(text);
+    final accExplicit = RegExp(r'(?:حساب|Account|من\s*حساب)\s*(?:\*+|\d*\*+)?([0-9]{4})', caseSensitive: false).firstMatch(text);
 
     if (cardExplicit != null) {
       cardLast4 = cardExplicit.group(1);
@@ -332,7 +339,7 @@ class BankSmsGovernanceParser {
 
     if (cardLast4 == null && accountLast4 == null) {
       final genericMatch1 = RegExp(r'(?:\*+)([0-9]{4})').firstMatch(text);
-      final genericMatch2 = RegExp(r'([0-9]{4})(?:\*+)').firstMatch(text);
+      final genericMatch2 = RegExp(r'(?<!ل)([0-9]{4})(?:\*+)').firstMatch(text);
       final genericDigits = genericMatch1?.group(1) ?? genericMatch2?.group(1);
       if (genericDigits != null) {
         if (pMethod == 'حوالة بنكية') {
@@ -737,7 +744,7 @@ class _MainDashboardState extends State<MainDashboard> {
   bool _isLoading = true;
   int _pendingCount = 0;
   bool _isSyncing = false;
-  bool _rapidBatchMode = false; // وضع الإدخال المتتالي السريع (تجميع قبل الرفع)
+  bool _rapidBatchMode = false;
   StreamSubscription<ConnectivityResult>? _connSub;
   Timer? _autoSyncTimer;
   Timer? _debounceSyncTimer;
@@ -780,10 +787,9 @@ class _MainDashboardState extends State<MainDashboard> {
     });
   }
 
-  /// جدولة مزامنة صامتة بعد 3 ثوانٍ في الوضع العادي (Optimistic Background Sync)
   void _triggerOptimisticSync() {
     _updatePendingCount();
-    if (_rapidBatchMode) return; // في وضع التجميع، ننتظر ضغطة الإرسال أو إغلاق الوضع
+    if (_rapidBatchMode) return;
 
     _debounceSyncTimer?.cancel();
     _debounceSyncTimer = Timer(const Duration(seconds: 3), () {
@@ -837,7 +843,6 @@ class _MainDashboardState extends State<MainDashboard> {
               ),
             ),
           );
-          // تحديث صامت لبيانات النظام في الخلفية دون تجميد الشاشة
           _fetchSystemData(silent: true);
         }
       } else {
@@ -1230,7 +1235,7 @@ class _MainDashboardState extends State<MainDashboard> {
 }
 
 // -------------------------------------------------------------
-// نموذج عنصر في شاشة المعاينة المتعددة
+// نموذج عنصر في شاشة المعاينة المتعددة (يدعم الخريطة المؤقتة + البطاقة/الحساب)
 // -------------------------------------------------------------
 class _BulkDraftItem {
   bool selected;
@@ -1241,6 +1246,8 @@ class _BulkDraftItem {
   String? accountId;
   String? cardId;
   String? categoryId;
+  String? tempMapId;
+  String? tempSubcatId;
 
   _BulkDraftItem({
     this.selected = true,
@@ -1251,6 +1258,8 @@ class _BulkDraftItem {
     this.accountId,
     this.cardId,
     this.categoryId,
+    this.tempMapId,
+    this.tempSubcatId,
   });
 }
 
@@ -1319,16 +1328,20 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
     );
   }
 
-  List<Map<String, String>> _getFilteredCategories() {
-    if (_selectedTempMapId != null && _selectedTempMapId!.isNotEmpty) {
+  List<Map<String, String>> _getFilteredCategoriesForMap(String? mapId) {
+    if (mapId != null && mapId.isNotEmpty) {
       final filteredSub = widget.tempSubCategories
-          .where((sub) => sub['map_id'].toString() == _selectedTempMapId)
+          .where((sub) => sub['map_id'].toString() == mapId)
           .map((sub) => {'id': sub['id'].toString(), 'name': sub['name'].toString()})
           .toList();
 
       if (filteredSub.isNotEmpty) return filteredSub;
     }
     return widget.categories;
+  }
+
+  List<Map<String, String>> _getFilteredCategories() {
+    return _getFilteredCategoriesForMap(_selectedTempMapId);
   }
 
   String? _guessCategory(String desc, String fullText) {
@@ -1431,7 +1444,6 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
   void _applyPastedSms(String text) {
     if (text.trim().isEmpty) return;
 
-    // إذا اكتشف المحرك وجود أكثر من رسالة في الحافظة، نفتح مباشرة شاشة اللصق المتعدد!
     final multiResults = BankSmsGovernanceParser.parseBatch(text);
     if (multiResults.length > 1) {
       _openBulkSmsModal(multiResults, text);
@@ -1482,7 +1494,7 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
     );
   }
 
-  /// نافذة المعاينة والاعتماد السريع لـ 6 أو 8 رسائل دفعة واحدة
+  /// نافذة المعاينة والاعتماد السريع للرسائل المتعددة (تدعم الخرائط المؤقتة + البطاقة والبنك)
   void _openBulkSmsModal(List<ParsedBankResult> parsedList, String fullRawText) {
     final segments = BankSmsGovernanceParser.splitMultipleSms(fullRawText);
     final drafts = <_BulkDraftItem>[];
@@ -1501,8 +1513,10 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
         movementType: res.movementType,
         paymentMethod: resolved['paymentMethod'] ?? res.paymentMethod,
         accountId: resolved['accountId'],
-        cardId: resolved['cardId'],
+        cardId: resolved['cardId'] ?? '',
         categoryId: catId,
+        tempMapId: null,
+        tempSubcatId: null,
       ));
     }
 
@@ -1518,9 +1532,9 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
             final totalSelectedAmt = drafts.where((d) => d.selected).fold<double>(0, (sum, d) => sum + d.amount);
 
             return DraggableScrollableSheet(
-              initialChildSize: 0.85,
+              initialChildSize: 0.88,
               minChildSize: 0.5,
-              maxChildSize: 0.95,
+              maxChildSize: 0.96,
               expand: false,
               builder: (_, scrollController) {
                 return Column(
@@ -1560,12 +1574,14 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
                     Expanded(
                       child: ListView.builder(
                         controller: scrollController,
-                        padding: const EdgeInsets.all(12),
+                        padding: const EdgeInsets.all(10),
                         itemCount: drafts.length,
                         itemBuilder: (context, idx) {
                           final item = drafts[idx];
                           final isRefund = item.movementType == 'استرداد_بطاقة';
                           final isIncome = item.movementType == 'دخل';
+                          final isDebt = item.movementType == 'دين_على_الغير';
+                          final subCategoriesForSelectedMap = _getFilteredCategoriesForMap(item.tempMapId);
 
                           return Card(
                             margin: const EdgeInsets.only(bottom: 10),
@@ -1573,7 +1589,7 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
                             shape: RoundedRectangleBorder(
                               borderRadius: BorderRadius.circular(10),
                               side: BorderSide(
-                                color: item.selected ? const Color(0xFF0F4C81).withOpacity(0.4) : Colors.grey.shade300,
+                                color: item.selected ? const Color(0xFF0F4C81).withOpacity(0.45) : Colors.grey.shade300,
                               ),
                             ),
                             child: Padding(
@@ -1581,27 +1597,32 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
+                                  // الصف 1: التحديد + البيان + المبلغ
                                   Row(
                                     children: [
-                                      Checkbox(
-                                        value: item.selected,
-                                        activeColor: const Color(0xFF0F4C81),
-                                        onChanged: (v) => setModalState(() => item.selected = v ?? true),
+                                      SizedBox(
+                                        width: 32,
+                                        height: 32,
+                                        child: Checkbox(
+                                          value: item.selected,
+                                          activeColor: const Color(0xFF0F4C81),
+                                          onChanged: (v) => setModalState(() => item.selected = v ?? true),
+                                        ),
                                       ),
                                       Expanded(
                                         child: TextFormField(
                                           initialValue: item.description,
-                                          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13.5, color: Colors.black87),
+                                          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: Colors.black87),
                                           decoration: const InputDecoration(
                                             isDense: true,
                                             labelText: 'البيان / المتجر',
                                             border: OutlineInputBorder(),
-                                            contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+                                            contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 7),
                                           ),
                                           onChanged: (val) => item.description = val,
                                         ),
                                       ),
-                                      const SizedBox(width: 8),
+                                      const SizedBox(width: 6),
                                       Container(
                                         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
                                         decoration: BoxDecoration(
@@ -1614,7 +1635,7 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
                                           '${item.amount} ر.س',
                                           style: TextStyle(
                                             fontWeight: FontWeight.bold,
-                                            fontSize: 13,
+                                            fontSize: 12.5,
                                             color: isRefund
                                                 ? Colors.green.shade800
                                                 : (isIncome ? Colors.teal.shade800 : Colors.red.shade800),
@@ -1624,6 +1645,8 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
                                     ],
                                   ),
                                   const SizedBox(height: 8),
+
+                                  // الصف 2: نوع الحركة + الحساب البنكي / البطاقة (يوضح البنك ورقم البطاقة للجميع بما فيها الكاش باك)
                                   Row(
                                     children: [
                                       Expanded(
@@ -1633,11 +1656,11 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
                                           isExpanded: true,
                                           decoration: const InputDecoration(
                                             isDense: true,
-                                            labelText: 'النوع',
+                                            labelText: 'نوع الحركة',
                                             border: OutlineInputBorder(),
-                                            contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+                                            contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 7),
                                           ),
-                                          style: const TextStyle(fontSize: 11.5, color: Colors.black87),
+                                          style: const TextStyle(fontSize: 11, color: Colors.black87, fontWeight: FontWeight.bold),
                                           items: _movementTypes
                                               .map((t) => DropdownMenuItem(value: t['value'], child: Text(t['label']!, overflow: TextOverflow.ellipsis)))
                                               .toList(),
@@ -1647,43 +1670,148 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
                                                 item.movementType = val;
                                                 if (val == 'دين_على_الغير' || val == 'استرداد_بطاقة') {
                                                   item.categoryId = null;
+                                                  item.tempMapId = null;
+                                                  item.tempSubcatId = null;
                                                 }
                                               });
                                             }
                                           },
                                         ),
                                       ),
-                                      const SizedBox(width: 8),
-                                      if (item.movementType != 'دين_على_الغير' && item.movementType != 'استرداد_بطاقة')
-                                        Expanded(
-                                          flex: 6,
-                                          child: DropdownButtonFormField<String>(
-                                            value: item.categoryId,
-                                            isExpanded: true,
-                                            decoration: const InputDecoration(
-                                              isDense: true,
-                                              labelText: 'البند الرئيسي',
-                                              border: OutlineInputBorder(),
-                                              contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 8),
-                                            ),
-                                            hint: const Text('اختر البند...', style: TextStyle(fontSize: 11)),
-                                            style: const TextStyle(fontSize: 11.5, color: Colors.black87),
-                                            items: widget.categories
-                                                .map((c) => DropdownMenuItem(value: c['id'], child: Text(c['name'] ?? '', overflow: TextOverflow.ellipsis)))
-                                                .toList(),
-                                            onChanged: (val) => setModalState(() => item.categoryId = val),
+                                      const SizedBox(width: 6),
+                                      Expanded(
+                                        flex: 6,
+                                        child: DropdownButtonFormField<String>(
+                                          value: widget.accounts.any((a) => a['id'] == item.accountId) ? item.accountId : null,
+                                          isExpanded: true,
+                                          decoration: const InputDecoration(
+                                            isDense: true,
+                                            labelText: 'الحساب / البنك',
+                                            border: OutlineInputBorder(),
+                                            contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 7),
                                           ),
-                                        )
-                                      else
-                                        Expanded(
-                                          flex: 6,
-                                          child: Text(
-                                            item.movementType == 'استرداد_بطاقة' ? 'يُخصم من رصيد البطاقة تلقائياً' : 'ذمة خارج الميزانية',
-                                            style: TextStyle(fontSize: 11, color: Colors.blueGrey.shade700, fontWeight: FontWeight.bold),
-                                          ),
+                                          style: const TextStyle(fontSize: 11, color: Colors.black87),
+                                          items: widget.accounts
+                                              .map((a) => DropdownMenuItem(value: a['id'], child: Text(a['name'] ?? '', overflow: TextOverflow.ellipsis)))
+                                              .toList(),
+                                          onChanged: (val) => setModalState(() => item.accountId = val),
                                         ),
+                                      ),
                                     ],
                                   ),
+                                  const SizedBox(height: 8),
+
+                                  // الصف 3: البطاقة المستخدمة (تظهر لكل العمليات وخاصة الكاش باك لتحديد رقم البطاقة واسم البنك)
+                                  DropdownButtonFormField<String>(
+                                    value: (item.cardId != null && (item.cardId == '' || widget.cards.any((c) => c['id'].toString() == item.cardId)))
+                                        ? item.cardId
+                                        : '',
+                                    isExpanded: true,
+                                    decoration: InputDecoration(
+                                      isDense: true,
+                                      labelText: isRefund ? 'البطاقة المسترد إليها المبلغ (البنك والرقم)' : 'البطاقة / الوسيلة',
+                                      labelStyle: TextStyle(
+                                        fontSize: 11,
+                                        color: isRefund ? Colors.green.shade800 : const Color(0xFF0F4C81),
+                                        fontWeight: FontWeight.bold,
+                                      ),
+                                      border: const OutlineInputBorder(),
+                                      contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
+                                    ),
+                                    style: const TextStyle(fontSize: 11.5, color: Colors.black87, fontWeight: FontWeight.bold),
+                                    items: [
+                                      const DropdownMenuItem<String>(
+                                        value: '',
+                                        child: Text('بدون بطاقة (حوالة / نقدي)', style: TextStyle(color: Colors.black54, fontWeight: FontWeight.normal)),
+                                      ),
+                                      ...widget.cards.map((c) => DropdownMenuItem<String>(
+                                            value: c['id'].toString(),
+                                            child: Text(c['name'] ?? '', overflow: TextOverflow.ellipsis),
+                                          )),
+                                    ],
+                                    onChanged: (val) {
+                                      setModalState(() {
+                                        item.cardId = val ?? '';
+                                        if (val != null && val.isNotEmpty) {
+                                          final cardObj = widget.cards.firstWhere((c) => c['id'].toString() == val, orElse: () => {});
+                                          if (cardObj.isNotEmpty && (cardObj['account_id'] ?? '').toString().isNotEmpty) {
+                                            item.accountId = cardObj['account_id'].toString();
+                                          }
+                                        }
+                                      });
+                                    },
+                                  ),
+
+                                  // الصف 4: الخريطة المؤقتة + البند الرئيسي/التابع (للمصروف والدخل)
+                                  if (!isDebt && !isRefund) ...[
+                                    const SizedBox(height: 8),
+                                    Row(
+                                      children: [
+                                        if (widget.tempMaps.isNotEmpty) ...[
+                                          Expanded(
+                                            flex: 5,
+                                            child: DropdownButtonFormField<String?>(
+                                              value: (item.tempMapId != null && widget.tempMaps.any((m) => m['id'] == item.tempMapId))
+                                                  ? item.tempMapId
+                                                  : null,
+                                              isExpanded: true,
+                                              decoration: const InputDecoration(
+                                                isDense: true,
+                                                labelText: 'الخريطة المؤقتة',
+                                                border: OutlineInputBorder(),
+                                                contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 7),
+                                              ),
+                                              style: const TextStyle(fontSize: 11, color: Colors.black87),
+                                              items: [
+                                                const DropdownMenuItem<String?>(
+                                                  value: null,
+                                                  child: Text('عامة (بدون مؤقتة)', overflow: TextOverflow.ellipsis, style: TextStyle(color: Colors.teal, fontWeight: FontWeight.bold)),
+                                                ),
+                                                ...widget.tempMaps.map((m) => DropdownMenuItem<String?>(
+                                                      value: m['id'],
+                                                      child: Text(m['name'] ?? '', overflow: TextOverflow.ellipsis),
+                                                    )),
+                                              ],
+                                              onChanged: (val) {
+                                                setModalState(() {
+                                                  item.tempMapId = val;
+                                                  item.categoryId = null;
+                                                  item.tempSubcatId = null;
+                                                });
+                                              },
+                                            ),
+                                          ),
+                                          const SizedBox(width: 6),
+                                        ],
+                                        Expanded(
+                                          flex: 5,
+                                          child: DropdownButtonFormField<String>(
+                                            value: subCategoriesForSelectedMap.any((c) => c['id'] == item.categoryId) ? item.categoryId : null,
+                                            isExpanded: true,
+                                            decoration: InputDecoration(
+                                              isDense: true,
+                                              labelText: item.tempMapId != null ? 'البند التابع للمؤقتة' : 'البند الرئيسي',
+                                              border: const OutlineInputBorder(),
+                                              contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
+                                            ),
+                                            hint: const Text('اختر البند...', style: TextStyle(fontSize: 11)),
+                                            style: const TextStyle(fontSize: 11, color: Colors.black87),
+                                            items: subCategoriesForSelectedMap
+                                                .map((c) => DropdownMenuItem(value: c['id'], child: Text(c['name'] ?? '', overflow: TextOverflow.ellipsis)))
+                                                .toList(),
+                                            onChanged: (val) {
+                                              setModalState(() {
+                                                item.categoryId = val;
+                                                if (item.tempMapId != null) {
+                                                  item.tempSubcatId = val;
+                                                }
+                                              });
+                                            },
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ],
                                 ],
                               ),
                             ),
@@ -1720,17 +1848,20 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
 
                                     for (final d in drafts.where((e) => e.selected && e.amount > 0)) {
                                       final bypass = (d.movementType == 'دين_على_الغير' || d.movementType == 'استرداد_بطاقة');
+                                      final hasTempMap = (d.tempMapId != null && d.tempMapId!.isNotEmpty);
                                       payloads.add({
                                         "date": dateStr,
                                         "amount": d.amount,
                                         "type": d.movementType,
-                                        "payment_method": d.paymentMethod,
+                                        "payment_method": (d.cardId != null && d.cardId!.isNotEmpty)
+                                            ? (d.paymentMethod == 'حوالة بنكية' ? 'بطاقة ائتمانية' : d.paymentMethod)
+                                            : d.paymentMethod,
                                         "account_id": d.accountId ?? (widget.accounts.isNotEmpty ? widget.accounts.first['id'] : ""),
                                         "card_id": d.cardId ?? "",
                                         "description": d.description.trim(),
-                                        "category_id": bypass ? "" : (d.categoryId ?? ""),
-                                        "temp_map_id": "",
-                                        "temp_subcat_id": "",
+                                        "category_id": bypass ? "" : (!hasTempMap ? (d.categoryId ?? "") : ""),
+                                        "temp_map_id": bypass ? "" : (d.tempMapId ?? ""),
+                                        "temp_subcat_id": bypass ? "" : (hasTempMap ? (d.categoryId ?? "") : ""),
                                         "user": "${widget.currentUser} (تطبيق - دفعة)"
                                       });
                                     }
@@ -1790,16 +1921,13 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
       "user": "${widget.currentUser} (تطبيق)"
     };
 
-    // 1. الإضافة الفورية للطابور المحلي (أقل من 0.05 ثانية)
     await OfflineManager.enqueue(payload);
 
-    // 2. تفريغ الحقول فوراً لتكون الشاشة جاهزة للرسالة التالية في نفس اللحظة!
     setState(() {
       _amountController.clear();
       _notesController.clear();
     });
 
-    // 3. إخطار الشاشة الرئيسية لتحديث العداد أو بدء المزامنة الصامتة
     widget.onQueued();
 
     if (!mounted) return;
@@ -1828,7 +1956,6 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // شريط وضع الإدخال السريع (تجميع الحركات دون انتظار)
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
             decoration: BoxDecoration(
@@ -1871,7 +1998,6 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
           ),
           const SizedBox(height: 10),
 
-          // أزرار اللصق الذكي (مفرد + متعدد)
           Row(
             children: [
               Expanded(

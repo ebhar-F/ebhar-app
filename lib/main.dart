@@ -58,7 +58,7 @@ class EbharApp extends StatelessWidget {
 // إدارة طابور الحركات غير المرسلة
 // -------------------------------------------------------------
 class OfflineManager {
-  static Future<List>> getQueue() async {
+  static Future<List<Map<String, dynamic>>> getQueue() async {
     final prefs = await SharedPreferences.getInstance();
     final list = prefs.getStringList(kOfflineQueueKey) ?? [];
     return list.map((item) => json.decode(item) as Map<String, dynamic>).toList();
@@ -211,6 +211,7 @@ class BankSmsGovernanceParser {
     );
   }
 }
+
 // -------------------------------------------------------------
 // بوابة الدخول وفحص البصمة
 // -------------------------------------------------------------
@@ -575,6 +576,7 @@ class _BiometricPromptScreenState extends State<BiometricPromptScreen> {
     );
   }
 }
+
 // -------------------------------------------------------------
 // 3. الشاشة الرئيسية المشتركة مع المزامنة التلقائية اللحظية
 // -------------------------------------------------------------
@@ -594,11 +596,11 @@ class _MainDashboardState extends State<MainDashboard> {
   StreamSubscription<ConnectivityResult>? _connSub;
   Timer? _autoSyncTimer;
 
-  List> _accountsList = [];
-  List> _cardsList = [];
-  List> _categoriesList = [];
-  List> _tempMapsList = [];
-  List> _tempSubCategoriesList = [];
+  List<Map<String, String>> _accountsList = [];
+  List<Map<String, dynamic>> _cardsList = [];
+  List<Map<String, String>> _categoriesList = [];
+  List<Map<String, String>> _tempMapsList = [];
+  List<Map<String, dynamic>> _tempSubCategoriesList = [];
 
   @override
   void initState() {
@@ -815,13 +817,13 @@ class _MainDashboardState extends State<MainDashboard> {
     final rawTempMaps = (raw['tempMaps'] as List?) ?? [];
     final rawTempSub = (raw['tempSubCategories'] as List?) ?? [];
 
-    final parsedAccounts = >[];
+    final parsedAccounts = <Map<String, String>>[];
     for (int i = 0; i < rawAccounts.length; i++) {
       final name = _extractName(rawAccounts[i]);
       if (name.isNotEmpty) parsedAccounts.add({'id': _extractId(rawAccounts[i], i), 'name': name});
     }
 
-    final parsedCards = >[];
+    final parsedCards = <Map<String, dynamic>>[];
     for (int i = 0; i < rawCards.length; i++) {
       final name = _extractName(rawCards[i]);
       final last4 = (rawCards[i]['last4'] ?? '').toString();
@@ -830,19 +832,19 @@ class _MainDashboardState extends State<MainDashboard> {
       if (name.isNotEmpty) parsedCards.add({'id': _extractId(rawCards[i], i), 'name': displayName, 'account_id': accId, 'last4': last4});
     }
 
-    final parsedCategories = >[];
+    final parsedCategories = <Map<String, String>>[];
     for (int i = 0; i < rawCategories.length; i++) {
       final name = _extractName(rawCategories[i]);
       if (name.isNotEmpty) parsedCategories.add({'id': _extractId(rawCategories[i], i), 'name': name});
     }
 
-    final parsedTempMaps = >[];
+    final parsedTempMaps = <Map<String, String>>[];
     for (int i = 0; i < rawTempMaps.length; i++) {
       final name = _extractName(rawTempMaps[i]);
       if (name.isNotEmpty) parsedTempMaps.add({'id': _extractId(rawTempMaps[i], i), 'name': name});
     }
 
-    final parsedTempSub = >[];
+    final parsedTempSub = <Map<String, dynamic>>[];
     for (int i = 0; i < rawTempSub.length; i++) {
       final name = _extractName(rawTempSub[i]);
       final mapId = (rawTempSub[i]['map_id'] ?? rawTempSub[i]['temp_map_id'] ?? '').toString();
@@ -1018,11 +1020,11 @@ class _MainDashboardState extends State<MainDashboard> {
 // -------------------------------------------------------------
 class TransactionEntryScreen extends StatefulWidget {
   final String currentUser;
-  final List> accounts;
-  final List> cards;
-  final List> categories;
-  final List> tempMaps;
-  final List> tempSubCategories;
+  final List<Map<String, String>> accounts;
+  final List<Map<String, dynamic>> cards;
+  final List<Map<String, String>> categories;
+  final List<Map<String, String>> tempMaps;
+  final List<Map<String, dynamic>> tempSubCategories;
   final VoidCallback onSuccess;
   final VoidCallback onOfflineSaved;
 
@@ -1055,7 +1057,7 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
   String? _selectedAccountId;
   String? _selectedCardId;
 
-  final List> _movementTypes = [
+  final List<Map<String, String>> _movementTypes = [
     {'value': 'مصروف', 'label': 'مصروف'},
     {'value': 'دخل', 'label': 'دخل'},
     {'value': 'دين_على_الغير', 'label': 'دين / ذمة'},
@@ -1075,7 +1077,7 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
     );
   }
 
-  List> _getFilteredCategories() {
+  List<Map<String, String>> _getFilteredCategories() {
     if (_selectedTempMapId != null && _selectedTempMapId!.isNotEmpty) {
       final filteredSub = widget.tempSubCategories
           .where((sub) => sub['map_id'].toString() == _selectedTempMapId)
@@ -1254,7 +1256,6 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
     final currentCategories = _getFilteredCategories();
     final bool isDebt = (_movementType == 'دين_على_الغير');
     final bool isRefund = (_movementType == 'استرداد_بطاقة');
-    final bool bypassBudget = (isDebt || isRefund);
 
     return SingleChildScrollView(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
@@ -1569,7 +1570,7 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
 // -------------------------------------------------------------
 class BankTransferScreen extends StatefulWidget {
   final String currentUser;
-  final List> accounts;
+  final List<Map<String, String>> accounts;
   final VoidCallback onSuccess;
 
   const BankTransferScreen({

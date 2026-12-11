@@ -90,6 +90,8 @@ class ParsedBankResult {
   final String movementType;
   final String paymentMethod;
   final String? cardLast4;
+  final String? accountLast4;
+  final String? bankHint;
 
   ParsedBankResult({
     this.amount,
@@ -97,6 +99,8 @@ class ParsedBankResult {
     required this.movementType,
     required this.paymentMethod,
     this.cardLast4,
+    this.accountLast4,
+    this.bankHint,
   });
 }
 
@@ -108,11 +112,27 @@ class BankSmsGovernanceParser {
     String desc = '';
     String mType = 'مصروف';
     String pMethod = 'بطاقة مدى';
-    String? last4;
+    String? cardLast4;
+    String? accountLast4;
+    String? bankHint;
 
-    // 1. استخراج المبلغ بمرونة عالية لجميع صيغ البنوك
+    // 0. استنتاج البنك من نص الرسالة إن وجد
+    if (text.contains('الإنماء') || text.contains('الانماء') || lowerText.contains('alinma')) {
+      bankHint = 'الإنماء';
+    } else if (text.contains('البلاد') || lowerText.contains('albilad')) {
+      bankHint = 'البلاد';
+    } else if (text.contains('الراجحي') || lowerText.contains('alrajhi')) {
+      bankHint = 'الراجحي';
+    } else if (text.contains('الأهلي') || text.contains('الاهلي') || lowerText.contains('snb')) {
+      bankHint = 'الأهلي';
+    } else if (text.contains('الفرنسي') || lowerText.contains('bsf')) {
+      bankHint = 'الفرنسي';
+    }
+
+    // 1. استخراج المبلغ بدقة وتجنب التباس "الصرف المتبقي" أو "الرصيد"
     final amtRegexes = [
-      RegExp(r'(?:بـ|ب|بقيمة|مبلغ|بمبلغ)\s*([0-9]+(?:\.[0-9]+)?)\s*(?:SAR|ر\.س)?', caseSensitive: false),
+      RegExp(r'(?:مبلغ|بمبلغ|بقيمة)\s*[:\-]?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:SAR|ر\.س)?', caseSensitive: false),
+      RegExp(r'(?:بـ|ب)\s*([0-9]+(?:\.[0-9]+)?)\s*(?:SAR|ر\.س)', caseSensitive: false),
       RegExp(r'([0-9]+(?:\.[0-9]+)?)\s*(?:SAR|ر\.س)', caseSensitive: false),
     ];
     for (var reg in amtRegexes) {
@@ -144,62 +164,132 @@ class BankSmsGovernanceParser {
         lowerText.contains('visa') ||
         lowerText.contains('mastercard');
 
-    // 3. تحديد نوع الحركة وطريقة الدفع
+    // 3. تحديد نوع الحركة وطريقة الدفع (نفس منطق التطبيق الأصلي + الاسترداد)
     if (isRefundOrCashback) {
       mType = 'استرداد_بطاقة';
       pMethod = isCreditCard ? 'بطاقة ائتمانية' : 'بطاقة مدى';
-    } else if (text.contains('حوالة واردة') || text.contains('إيداع') || text.contains('ايداع')) {
+    } else if (text.contains('حوالة واردة') ||
+        text.contains('إيداع') ||
+        text.contains('ايداع') ||
+        text.contains('راتب')) {
       mType = 'دخل';
       pMethod = 'حوالة بنكية';
-    } else if (text.contains('حوالة صادرة') || text.contains('تحويل')) {
+    } else if (text.contains('حوالة صادرة') ||
+        text.contains('حوالة داخلية') ||
+        text.contains('حوالة محلية') ||
+        text.contains('حوالة سريعة') ||
+        text.contains('سداد فاتورة') ||
+        text.contains('سداد')) {
       mType = 'مصروف';
       pMethod = 'حوالة بنكية';
     } else if (isCreditCard) {
       mType = 'مصروف';
       pMethod = 'بطاقة ائتمانية';
-    } else if (text.contains('مدى') || text.contains('شراء-POS') || text.contains('نقطة بيع')) {
+    } else if (text.contains('مدى') ||
+        text.contains('شراء') ||
+        text.contains('POS') ||
+        text.contains('نقطة بيع') ||
+        text.contains('Apple Pay')) {
       mType = 'مصروف';
       pMethod = 'بطاقة مدى';
     }
 
-    // 4. استخراج اسم المتجر أو الطرف الثاني بدقة
-    final lines = text.split(RegExp(r'[\r\n]+'));
+    // 4. استخراج اسم المتجر أو المستفيد بدقة (مع تجنب التقاط "مبلغ" كحرف "لـ" أو "من")
+    final lines = text.split(RegExp(r'[
+]+'));
     for (var line in lines) {
       final trimmedLine = line.trim();
-      if (trimmedLine.startsWith('من ') || trimmedLine.startsWith('من\t')) {
-        desc = trimmedLine.replaceFirst(RegExp(r'^من\s*'), '').trim();
+      if (trimmedLine.startsWith('من ') || trimmedLine.startsWith('من:')) {
+        final candidate = trimmedLine.replaceFirst(RegExp(r'^من[:\s]+'), '').trim();
+        if (!candidate.startsWith('حساب') && !candidate.startsWith('بطاقة')) {
+          desc = candidate;
+          break;
+        }
+      } else if (trimmedLine.startsWith('إلى ') ||
+          trimmedLine.startsWith('الى ') ||
+          trimmedLine.startsWith('لـ ') ||
+          trimmedLine.startsWith('لـ:') ||
+          trimmedLine.startsWith('المستفيد')) {
+        desc = trimmedLine.replaceFirst(RegExp(r'^(?:إلى|الى|لـ|المستفيد)[:\s]+'), '').trim();
         break;
-      } else if (trimmedLine.startsWith('لـ') || trimmedLine.startsWith('ل ')) {
-        desc = trimmedLine.replaceFirst(RegExp(r'^(?:لـ|ل)\s*'), '').trim();
-        break;
-      } else if (trimmedLine.startsWith('لدى ')) {
-        desc = trimmedLine.replaceFirst(RegExp(r'^لدى\s*'), '').trim();
+      } else if (trimmedLine.startsWith('لدى ') || trimmedLine.startsWith('لدى:')) {
+        desc = trimmedLine.replaceFirst(RegExp(r'^لدى[:\s]+'), '').trim();
         break;
       }
     }
 
+    // إذا لم يُعثر في بداية الأسطر، نبحث بحدود كلمات واضحة (Word Boundaries)
     if (desc.isEmpty) {
-      final descMatch = RegExp(r'(?:لدى|من|لـ|ل)\s*([^\n\r\*]+)').firstMatch(text);
+      final descMatch = RegExp(
+        r'(?:^|\s)(?:لدى|إلى|الى|لـ|المستفيد)\s*[:\-]?\s*([^
+\*]+)',
+      ).firstMatch(text);
       if (descMatch != null) {
         desc = descMatch.group(1)?.trim() ?? '';
       }
     }
 
-    // تنظيف اسم المتجر/المستفيد من الأرقام والرموز
-    desc = desc.replaceAll(RegExp(r'(\d{4}\*|\*\d{4}|\*|SAR|ر\.س|في|بتاريخ|الساعة|إئتمانية|مدى).*', caseSensitive: false), '').trim();
-
-    if (isRefundOrCashback && desc.isEmpty) {
-      desc = text.contains('كاش باك') || lowerText.contains('cashback') ? 'كاش باك بطاقة' : 'استرداد / عكس عملية';
+    // إذا كانت حوالة واردة ولم يُستخرج الاسم بعد، نبحث بعد كلمة "من "
+    if (desc.isEmpty && mType == 'دخل') {
+      final fromMatch = RegExp(r'(?:^|\s)من\s+([^
+\*]+)').firstMatch(text);
+      if (fromMatch != null) {
+        final cand = fromMatch.group(1)?.trim() ?? '';
+        if (!cand.startsWith('حساب') && !cand.startsWith('بطاقة')) {
+          desc = cand;
+        }
+      }
     }
 
-    // 5. استخراج آخر 4 أرقام من البطاقة أو الحساب
-    final cardMatch1 = RegExp(r'(?:\*|\*{2})([0-9]{4})').firstMatch(text);
-    final cardMatch2 = RegExp(r'([0-9]{4})\*').firstMatch(text);
+    // تنظيف الوصف من ذيول الرسالة البنكية
+    desc = desc
+        .replaceAll(
+          RegExp(
+            r'(?:\d{4}\*|\*\d{4}|\*|SAR|ر\.س|في\s+\d|بتاريخ|الساعة|إئتمانية|ائتمانية|مدى|مبلغ\s+\d|الرصيد|الصرف المتبقي).*',
+            caseSensitive: false,
+          ),
+          '',
+        )
+        .trim();
 
-    if (cardMatch1 != null) {
-      last4 = cardMatch1.group(1);
-    } else if (cardMatch2 != null) {
-      last4 = cardMatch2.group(1);
+    // وصف افتراضي نظيف للحالات الخاصة إذا لم يكن هناك اسم متجر/مستفيد
+    if (desc.isEmpty) {
+      if (isRefundOrCashback) {
+        desc = (text.contains('استرجاع نقدي') || text.contains('كاش باك') || lowerText.contains('cashback'))
+            ? 'استرجاع نقدي (كاش باك)'
+            : 'استرداد / عكس عملية';
+      } else if (text.contains('حوالة صادرة')) {
+        desc = 'حوالة صادرة';
+      } else if (text.contains('حوالة واردة')) {
+        desc = 'حوالة واردة';
+      } else if (text.contains('سداد')) {
+        desc = 'سداد فاتورة';
+      }
+    }
+
+    // 5. استخراج آخر 4 أرقام للبطاقة والحساب بشكل مستقل
+    final cardExplicit = RegExp(r'(?:بطاقة|Card)\s*(?:\*+|\d*\*+)?([0-9]{4})', caseSensitive: false).firstMatch(text);
+    final accExplicit = RegExp(r'(?:حساب|Account)\s*(?:\*+|\d*\*+)?([0-9]{4})', caseSensitive: false).firstMatch(text);
+
+    if (cardExplicit != null) {
+      cardLast4 = cardExplicit.group(1);
+    }
+    if (accExplicit != null) {
+      accountLast4 = accExplicit.group(1);
+    }
+
+    // إذا لم تُذكر كلمة "بطاقة" أو "حساب" صراحةً، نلتقط النمط العام **XXXX أو XXXX*
+    if (cardLast4 == null && accountLast4 == null) {
+      final genericMatch1 = RegExp(r'(?:\*+)([0-9]{4})').firstMatch(text);
+      final genericMatch2 = RegExp(r'([0-9]{4})(?:\*+)').firstMatch(text);
+      final genericDigits = genericMatch1?.group(1) ?? genericMatch2?.group(1);
+      if (genericDigits != null) {
+        if (pMethod == 'حوالة بنكية') {
+          accountLast4 = genericDigits;
+        } else {
+          cardLast4 = genericDigits;
+        }
+      }
     }
 
     return ParsedBankResult(
@@ -207,7 +297,9 @@ class BankSmsGovernanceParser {
       description: desc,
       movementType: mType,
       paymentMethod: pMethod,
-      cardLast4: last4,
+      cardLast4: cardLast4,
+      accountLast4: accountLast4,
+      bankHint: bankHint,
     );
   }
 }
@@ -1061,7 +1153,7 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
     {'value': 'مصروف', 'label': 'مصروف'},
     {'value': 'دخل', 'label': 'دخل'},
     {'value': 'دين_على_الغير', 'label': 'دين / ذمة'},
-    {'value': 'استرداد_بطاقة', 'label': 'استرداد / كاش باك بطاقة'},
+    {'value': 'استرداد_بطاقة', 'label': 'استرداد / كاش باك'},
   ];
   final List<String> _paymentMethods = ['بطاقة مدى', 'بطاقة ائتمانية', 'حوالة بنكية', 'نقدي (كاش)'];
 
@@ -1071,7 +1163,7 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
       labelStyle: const TextStyle(fontSize: 13, color: Color(0xFF0F4C81), fontWeight: FontWeight.bold),
       filled: true,
       fillColor: Colors.white,
-      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
       border: OutlineInputBorder(borderRadius: BorderRadius.circular(8), borderSide: const BorderSide(color: Color(0xFFCBD5E1))),
       enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(8), borderSide: const BorderSide(color: Color(0xFFCBD5E1))),
     );
@@ -1132,7 +1224,8 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
       }
       _paymentMethod = result.paymentMethod;
 
-      // مطابقة عامة وديناميكية لأي بطاقة مسجلة عبر آخر 4 أرقام
+      // 1. مطابقة البطاقة عبر آخر 4 أرقام أو نوع البطاقة
+      bool cardMatched = false;
       if (result.cardLast4 != null && widget.cards.isNotEmpty) {
         final foundCard = widget.cards.firstWhere(
           (c) => c['last4'].toString().trim() == result.cardLast4!.trim() ||
@@ -1141,6 +1234,7 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
         );
 
         if (foundCard.isNotEmpty) {
+          cardMatched = true;
           _selectedCardId = foundCard['id'].toString();
           if (foundCard['account_id'] != null && foundCard['account_id'].toString().isNotEmpty) {
             _selectedAccountId = foundCard['account_id'].toString();
@@ -1153,8 +1247,51 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
         }
       }
 
-      if (_selectedAccountId == null && widget.accounts.isNotEmpty) {
-        _selectedAccountId = widget.accounts.first['id'];
+      // 2. إذا لم تُطابق البطاقة بالرقم وكانت الحركة بطاقة ائتمانية أو استرداد بطاقة، نختار البطاقة الائتمانية المسجلة
+      if (!cardMatched && (_paymentMethod == 'بطاقة ائتمانية' || _movementType == 'استرداد_بطاقة') && widget.cards.isNotEmpty) {
+        final creditCard = widget.cards.firstWhere(
+          (c) => c['name'].toString().contains('ائتمانية') ||
+                 c['name'].toString().contains('فيزا') ||
+                 c['name'].toString().contains('كاش باك') ||
+                 c['name'].toString().contains('بلاتينية'),
+          orElse: () => widget.cards.first,
+        );
+        _selectedCardId = creditCard['id'].toString();
+        if (creditCard['account_id'] != null && creditCard['account_id'].toString().isNotEmpty) {
+          _selectedAccountId = creditCard['account_id'].toString();
+        }
+      } else if (!cardMatched && _paymentMethod == 'حوالة بنكية') {
+        _selectedCardId = '';
+      }
+
+      // 3. مطابقة الحساب البنكي عبر آخر 4 أرقام أو تلميح اسم البنك
+      if (result.accountLast4 != null && widget.accounts.isNotEmpty) {
+        final foundAcc = widget.accounts.firstWhere(
+          (a) => a['name'].toString().contains(result.accountLast4!),
+          orElse: () => {},
+        );
+        if (foundAcc.isNotEmpty) {
+          _selectedAccountId = foundAcc['id'];
+        }
+      }
+
+      if (_selectedAccountId == null && result.bankHint != null && widget.accounts.isNotEmpty) {
+        final foundBankAcc = widget.accounts.firstWhere(
+          (a) => a['name'].toString().contains(result.bankHint!),
+          orElse: () => {},
+        );
+        if (foundBankAcc.isNotEmpty) {
+          _selectedAccountId = foundBankAcc['id'];
+        }
+      }
+
+      // 4. تعيين الحساب الافتراضي (الإنماء أو أول حساب) لضمان عدم بقاء الحساب فارغاً أبداً
+      if ((_selectedAccountId == null || _selectedAccountId!.isEmpty) && widget.accounts.isNotEmpty) {
+        final defaultAcc = widget.accounts.firstWhere(
+          (a) => a['name'].toString().contains('الإنماء') || a['name'].toString().contains('الانماء'),
+          orElse: () => widget.accounts.first,
+        );
+        _selectedAccountId = defaultAcc['id'];
       }
 
       if (_movementType == 'دين_على_الغير' || _movementType == 'استرداد_بطاقة') {
@@ -1330,6 +1467,7 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
               Expanded(
                 child: DropdownButtonFormField<String>(
                   value: _movementType,
+                  isExpanded: true,
                   dropdownColor: Colors.white,
                   style: const TextStyle(color: Colors.black87, fontSize: 13),
                   decoration: _fieldStyle('نوع الحركة'),
@@ -1340,6 +1478,7 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
                       value: t['value'],
                       child: Text(
                         t['label']!,
+                        overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                           color: isRefundOption
                               ? Colors.green.shade800
@@ -1367,10 +1506,14 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
               Expanded(
                 child: DropdownButtonFormField<String>(
                   value: _paymentMethod,
+                  isExpanded: true,
                   dropdownColor: Colors.white,
                   style: const TextStyle(color: Colors.black87, fontSize: 12),
                   decoration: _fieldStyle('طريقة الدفع'),
-                  items: _paymentMethods.map((m) => DropdownMenuItem(value: m, child: Text(m))).toList(),
+                  items: _paymentMethods.map((m) => DropdownMenuItem(
+                    value: m,
+                    child: Text(m, overflow: TextOverflow.ellipsis),
+                  )).toList(),
                   onChanged: (val) => setState(() => _paymentMethod = val!),
                 ),
               ),
@@ -1425,6 +1568,7 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
           ] else ...[
             DropdownButtonFormField<String?>(
               value: _selectedTempMapId,
+              isExpanded: true,
               dropdownColor: Colors.white,
               style: const TextStyle(color: Colors.black87, fontSize: 13),
               decoration: _fieldStyle('جهة الصرف / الخريطة المؤقتة'),
@@ -1432,12 +1576,12 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
               items: [
                 const DropdownMenuItem<String?>(
                   value: null,
-                  child: Text('بدون جهة خاصة (خريطة الصرف العامة)', style: TextStyle(color: Colors.teal, fontWeight: FontWeight.bold)),
+                  child: Text('بدون جهة خاصة (خريطة الصرف العامة)', overflow: TextOverflow.ellipsis, style: TextStyle(color: Colors.teal, fontWeight: FontWeight.bold)),
                 ),
                 ...widget.tempMaps.map((map) {
                   return DropdownMenuItem<String?>(
                     value: map['id'],
-                    child: Text(map['name'] ?? '', style: const TextStyle(color: Colors.black87)),
+                    child: Text(map['name'] ?? '', overflow: TextOverflow.ellipsis, style: const TextStyle(color: Colors.black87)),
                   );
                 }),
               ],
@@ -1452,6 +1596,7 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
 
             DropdownButtonFormField<String>(
               value: _selectedCategoryId,
+              isExpanded: true,
               dropdownColor: Colors.white,
               style: const TextStyle(color: Colors.black87, fontSize: 13),
               decoration: _fieldStyle(_selectedTempMapId != null ? 'البند التابع للخطة المؤقتة' : 'البند الرئيسي'),
@@ -1459,7 +1604,7 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
               items: currentCategories.map((cat) {
                 return DropdownMenuItem<String>(
                   value: cat['id'],
-                  child: Text(cat['name'] ?? '', style: const TextStyle(color: Colors.black87)),
+                  child: Text(cat['name'] ?? '', overflow: TextOverflow.ellipsis, style: const TextStyle(color: Colors.black87)),
                 );
               }).toList(),
               onChanged: (val) => setState(() => _selectedCategoryId = val),
@@ -1469,6 +1614,7 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
 
           DropdownButtonFormField<String>(
             value: _selectedAccountId,
+            isExpanded: true,
             dropdownColor: Colors.white,
             style: const TextStyle(color: Colors.black87, fontSize: 13),
             decoration: _fieldStyle('الحساب البنكي'),
@@ -1476,7 +1622,7 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
             items: widget.accounts.map((acc) {
               return DropdownMenuItem<String>(
                 value: acc['id'],
-                child: Text(acc['name'] ?? '', style: const TextStyle(color: Colors.black87)),
+                child: Text(acc['name'] ?? '', overflow: TextOverflow.ellipsis, style: const TextStyle(color: Colors.black87)),
               );
             }).toList(),
             onChanged: (val) => setState(() => _selectedAccountId = val),
@@ -1485,6 +1631,7 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
 
           DropdownButtonFormField<String>(
             value: _selectedCardId,
+            isExpanded: true,
             dropdownColor: Colors.white,
             style: const TextStyle(color: Colors.black87, fontSize: 13),
             decoration: _fieldStyle('البطاقة المستخدمة'),
@@ -1514,7 +1661,7 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
             style: const TextStyle(color: Colors.black87),
             decoration: _fieldStyle('البيان / سبب الحركة').copyWith(
               hintText: isRefund
-                  ? 'مثال: كاش باك شهري / عكس عملية'
+                  ? 'مثال: استرجاع نقدي (كاش باك) / عكس عملية'
                   : (isDebt ? 'مثال: مشتريات صيدلية (دين على زوجتي)' : 'مثال: وقود، تموينات...'),
               hintStyle: const TextStyle(fontSize: 12, color: Colors.black38),
             ),
@@ -1537,7 +1684,7 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
               _isSaving
                   ? 'جاري الحفظ...'
                   : (isRefund
-                      ? 'حفظ كـ (استرداد / كاش باك بطاقة)'
+                      ? 'حفظ كـ (استرداد / كاش باك)'
                       : (isDebt ? 'حفظ الحركة كـ (دين / ذمة)' : 'حفظ الحركة المالية')),
               style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Colors.white),
             ),
@@ -1653,6 +1800,7 @@ class _BankTransferScreenState extends State<BankTransferScreen> {
         children: [
           DropdownButtonFormField<String>(
             value: _fromAccountId,
+            isExpanded: true,
             dropdownColor: Colors.white,
             style: const TextStyle(color: Colors.black87),
             decoration: const InputDecoration(
@@ -1665,7 +1813,7 @@ class _BankTransferScreenState extends State<BankTransferScreen> {
             items: widget.accounts.map((acc) {
               return DropdownMenuItem<String>(
                 value: acc['id'],
-                child: Text(acc['name'] ?? ''),
+                child: Text(acc['name'] ?? '', overflow: TextOverflow.ellipsis),
               );
             }).toList(),
             onChanged: (val) => setState(() => _fromAccountId = val),
@@ -1675,6 +1823,7 @@ class _BankTransferScreenState extends State<BankTransferScreen> {
           const SizedBox(height: 12),
           DropdownButtonFormField<String>(
             value: _toAccountId,
+            isExpanded: true,
             dropdownColor: Colors.white,
             style: const TextStyle(color: Colors.black87),
             decoration: const InputDecoration(
@@ -1687,7 +1836,7 @@ class _BankTransferScreenState extends State<BankTransferScreen> {
             items: widget.accounts.map((acc) {
               return DropdownMenuItem<String>(
                 value: acc['id'],
-                child: Text(acc['name'] ?? ''),
+                child: Text(acc['name'] ?? '', overflow: TextOverflow.ellipsis),
               );
             }).toList(),
             onChanged: (val) => setState(() => _toAccountId = val),

@@ -58,7 +58,7 @@ class EbharApp extends StatelessWidget {
 // إدارة طابور الحركات غير المرسلة
 // -------------------------------------------------------------
 class OfflineManager {
-  static Future<List<Map<String, dynamic>>> getQueue() async {
+  static Future<List>> getQueue() async {
     final prefs = await SharedPreferences.getInstance();
     final list = prefs.getStringList(kOfflineQueueKey) ?? [];
     return list.map((item) => json.decode(item) as Map<String, dynamic>).toList();
@@ -103,6 +103,7 @@ class ParsedBankResult {
 class BankSmsGovernanceParser {
   static ParsedBankResult parse(String sms) {
     final text = sms.trim();
+    final lowerText = text.toLowerCase();
     double? amount;
     String desc = '';
     String mType = 'مصروف';
@@ -122,14 +123,38 @@ class BankSmsGovernanceParser {
       }
     }
 
-    // 2. تحديد نوع الحركة وطريقة الدفع
-    if (text.contains('حوالة واردة') || text.contains('إيداع') || text.contains('ايداع')) {
+    // 2. فحص عبارات الاسترداد وعكس العمليات والكاش باك
+    final bool isRefundOrCashback =
+        text.contains('عكس عملية') ||
+        text.contains('عكس عمليه') ||
+        text.contains('استرداد') ||
+        text.contains('إسترداد') ||
+        text.contains('استرجاع') ||
+        text.contains('مرتجع') ||
+        text.contains('كاش باك') ||
+        lowerText.contains('refund') ||
+        lowerText.contains('reversal') ||
+        lowerText.contains('cashback') ||
+        lowerText.contains('credit back');
+
+    final bool isCreditCard =
+        text.contains('إئتمانية') ||
+        text.contains('ائتمانية') ||
+        lowerText.contains('credit') ||
+        lowerText.contains('visa') ||
+        lowerText.contains('mastercard');
+
+    // 3. تحديد نوع الحركة وطريقة الدفع
+    if (isRefundOrCashback) {
+      mType = 'استرداد_بطاقة';
+      pMethod = isCreditCard ? 'بطاقة ائتمانية' : 'بطاقة مدى';
+    } else if (text.contains('حوالة واردة') || text.contains('إيداع') || text.contains('ايداع')) {
       mType = 'دخل';
       pMethod = 'حوالة بنكية';
     } else if (text.contains('حوالة صادرة') || text.contains('تحويل')) {
       mType = 'مصروف';
       pMethod = 'حوالة بنكية';
-    } else if (text.contains('إئتمانية') || text.contains('ائتمانية')) {
+    } else if (isCreditCard) {
       mType = 'مصروف';
       pMethod = 'بطاقة ائتمانية';
     } else if (text.contains('مدى') || text.contains('شراء-POS') || text.contains('نقطة بيع')) {
@@ -137,7 +162,7 @@ class BankSmsGovernanceParser {
       pMethod = 'بطاقة مدى';
     }
 
-    // 3. استخراج اسم المتجر أو الطرف الثاني بدقة
+    // 4. استخراج اسم المتجر أو الطرف الثاني بدقة
     final lines = text.split(RegExp(r'[\r\n]+'));
     for (var line in lines) {
       final trimmedLine = line.trim();
@@ -163,7 +188,11 @@ class BankSmsGovernanceParser {
     // تنظيف اسم المتجر/المستفيد من الأرقام والرموز
     desc = desc.replaceAll(RegExp(r'(\d{4}\*|\*\d{4}|\*|SAR|ر\.س|في|بتاريخ|الساعة|إئتمانية|مدى).*', caseSensitive: false), '').trim();
 
-    // 4. استخراج آخر 4 أرقام من البطاقة أو الحساب
+    if (isRefundOrCashback && desc.isEmpty) {
+      desc = text.contains('كاش باك') || lowerText.contains('cashback') ? 'كاش باك بطاقة' : 'استرداد / عكس عملية';
+    }
+
+    // 5. استخراج آخر 4 أرقام من البطاقة أو الحساب
     final cardMatch1 = RegExp(r'(?:\*|\*{2})([0-9]{4})').firstMatch(text);
     final cardMatch2 = RegExp(r'([0-9]{4})\*').firstMatch(text);
 
@@ -182,7 +211,6 @@ class BankSmsGovernanceParser {
     );
   }
 }
-
 // -------------------------------------------------------------
 // بوابة الدخول وفحص البصمة
 // -------------------------------------------------------------
@@ -547,7 +575,6 @@ class _BiometricPromptScreenState extends State<BiometricPromptScreen> {
     );
   }
 }
-
 // -------------------------------------------------------------
 // 3. الشاشة الرئيسية المشتركة مع المزامنة التلقائية اللحظية
 // -------------------------------------------------------------
@@ -567,11 +594,11 @@ class _MainDashboardState extends State<MainDashboard> {
   StreamSubscription<ConnectivityResult>? _connSub;
   Timer? _autoSyncTimer;
 
-  List<Map<String, String>> _accountsList = [];
-  List<Map<String, dynamic>> _cardsList = [];
-  List<Map<String, String>> _categoriesList = [];
-  List<Map<String, String>> _tempMapsList = [];
-  List<Map<String, dynamic>> _tempSubCategoriesList = [];
+  List> _accountsList = [];
+  List> _cardsList = [];
+  List> _categoriesList = [];
+  List> _tempMapsList = [];
+  List> _tempSubCategoriesList = [];
 
   @override
   void initState() {
@@ -788,13 +815,13 @@ class _MainDashboardState extends State<MainDashboard> {
     final rawTempMaps = (raw['tempMaps'] as List?) ?? [];
     final rawTempSub = (raw['tempSubCategories'] as List?) ?? [];
 
-    final parsedAccounts = <Map<String, String>>[];
+    final parsedAccounts = >[];
     for (int i = 0; i < rawAccounts.length; i++) {
       final name = _extractName(rawAccounts[i]);
       if (name.isNotEmpty) parsedAccounts.add({'id': _extractId(rawAccounts[i], i), 'name': name});
     }
 
-    final parsedCards = <Map<String, dynamic>>[];
+    final parsedCards = >[];
     for (int i = 0; i < rawCards.length; i++) {
       final name = _extractName(rawCards[i]);
       final last4 = (rawCards[i]['last4'] ?? '').toString();
@@ -803,19 +830,19 @@ class _MainDashboardState extends State<MainDashboard> {
       if (name.isNotEmpty) parsedCards.add({'id': _extractId(rawCards[i], i), 'name': displayName, 'account_id': accId, 'last4': last4});
     }
 
-    final parsedCategories = <Map<String, String>>[];
+    final parsedCategories = >[];
     for (int i = 0; i < rawCategories.length; i++) {
       final name = _extractName(rawCategories[i]);
       if (name.isNotEmpty) parsedCategories.add({'id': _extractId(rawCategories[i], i), 'name': name});
     }
 
-    final parsedTempMaps = <Map<String, String>>[];
+    final parsedTempMaps = >[];
     for (int i = 0; i < rawTempMaps.length; i++) {
       final name = _extractName(rawTempMaps[i]);
       if (name.isNotEmpty) parsedTempMaps.add({'id': _extractId(rawTempMaps[i], i), 'name': name});
     }
 
-    final parsedTempSub = <Map<String, dynamic>>[];
+    final parsedTempSub = >[];
     for (int i = 0; i < rawTempSub.length; i++) {
       final name = _extractName(rawTempSub[i]);
       final mapId = (rawTempSub[i]['map_id'] ?? rawTempSub[i]['temp_map_id'] ?? '').toString();
@@ -987,15 +1014,15 @@ class _MainDashboardState extends State<MainDashboard> {
 }
 
 // -------------------------------------------------------------
-// 4. شاشة تسجيل حركة مع ميزة اللصق الذكي وحوكمة الحقول ودعم الدين
+// 4. شاشة تسجيل حركة مع ميزة اللصق الذكي وحوكمة الحقول ودعم الدين والاسترداد
 // -------------------------------------------------------------
 class TransactionEntryScreen extends StatefulWidget {
   final String currentUser;
-  final List<Map<String, String>> accounts;
-  final List<Map<String, dynamic>> cards;
-  final List<Map<String, String>> categories;
-  final List<Map<String, String>> tempMaps;
-  final List<Map<String, dynamic>> tempSubCategories;
+  final List> accounts;
+  final List> cards;
+  final List> categories;
+  final List> tempMaps;
+  final List> tempSubCategories;
   final VoidCallback onSuccess;
   final VoidCallback onOfflineSaved;
 
@@ -1021,17 +1048,18 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
   DateTime _selectedDate = DateTime.now();
   bool _isSaving = false;
 
-  String _movementType = 'مصروف'; // 'مصروف' | 'دخل' | 'دين_على_الغير'
+  String _movementType = 'مصروف'; // 'مصروف' | 'دخل' | 'دين_على_الغير' | 'استرداد_بطاقة'
   String _paymentMethod = 'بطاقة مدى';
   String? _selectedTempMapId;
   String? _selectedCategoryId;
   String? _selectedAccountId;
   String? _selectedCardId;
 
-  final List<Map<String, String>> _movementTypes = [
+  final List> _movementTypes = [
     {'value': 'مصروف', 'label': 'مصروف'},
     {'value': 'دخل', 'label': 'دخل'},
     {'value': 'دين_على_الغير', 'label': 'دين / ذمة'},
+    {'value': 'استرداد_بطاقة', 'label': 'استرداد / كاش باك بطاقة'},
   ];
   final List<String> _paymentMethods = ['بطاقة مدى', 'بطاقة ائتمانية', 'حوالة بنكية', 'نقدي (كاش)'];
 
@@ -1047,7 +1075,7 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
     );
   }
 
-  List<Map<String, String>> _getFilteredCategories() {
+  List> _getFilteredCategories() {
     if (_selectedTempMapId != null && _selectedTempMapId!.isNotEmpty) {
       final filteredSub = widget.tempSubCategories
           .where((sub) => sub['map_id'].toString() == _selectedTempMapId)
@@ -1064,9 +1092,12 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
 
     final result = BankSmsGovernanceParser.parse(text);
 
-    // البحث الذكي عن التصنيف إذا لم تكن الحركة ديناً
+    // البحث الذكي عن التصنيف إذا لم تكن الحركة ديناً أو استرداداً
     String? matchedCategory;
-    if (_movementType != 'دين_على_الغير' && result.description.isNotEmpty && widget.categories.isNotEmpty) {
+    if (_movementType != 'دين_على_الغير' &&
+        result.movementType != 'استرداد_بطاقة' &&
+        result.description.isNotEmpty &&
+        widget.categories.isNotEmpty) {
       final descUpper = result.description.toUpperCase();
       for (var cat in widget.categories) {
         final catName = (cat['name'] ?? '').toUpperCase();
@@ -1093,8 +1124,7 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
       if (result.description.isNotEmpty) {
         _notesController.text = result.description;
       }
-      
-      // إذا كان المستخدم قد حدد نوع "دين_على_الغير" يدوياً نحافظ عليه، وإلا نعتمد على نتيجة التحليل
+
       if (_movementType != 'دين_على_الغير') {
         _movementType = result.movementType;
       }
@@ -1113,8 +1143,9 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
           if (foundCard['account_id'] != null && foundCard['account_id'].toString().isNotEmpty) {
             _selectedAccountId = foundCard['account_id'].toString();
           }
-          // إذا كانت البطاقة ائتمانية نجعل طريقة الدفع مطابقة تلقائياً
-          if (foundCard['name'].toString().contains('ائتمانية') || foundCard['name'].toString().contains('فيزا') || foundCard['name'].toString().contains('كاش باك')) {
+          if (foundCard['name'].toString().contains('ائتمانية') ||
+              foundCard['name'].toString().contains('فيزا') ||
+              foundCard['name'].toString().contains('كاش باك')) {
             _paymentMethod = 'بطاقة ائتمانية';
           }
         }
@@ -1124,21 +1155,20 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
         _selectedAccountId = widget.accounts.first['id'];
       }
 
-      if (_movementType != 'دين_على_الغير') {
-        if (matchedCategory != null) {
-          _selectedCategoryId = matchedCategory;
-        }
-      } else {
+      if (_movementType == 'دين_على_الغير' || _movementType == 'استرداد_بطاقة') {
         _selectedCategoryId = null;
+        _selectedTempMapId = null;
+      } else if (matchedCategory != null) {
+        _selectedCategoryId = matchedCategory;
       }
     });
 
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        backgroundColor: Colors.teal,
+        backgroundColor: _movementType == 'استرداد_بطاقة' ? Colors.green.shade700 : Colors.teal,
         content: Text(
           result.amount != null
-              ? 'تم استخراج البيانات: ${result.amount} ر.س | ${result.description}'
+              ? 'تم استخراج البيانات (${_movementType == 'استرداد_بطاقة' ? 'استرداد بطاقة' : _movementType}): ${result.amount} ر.س | ${result.description}'
               : 'تم استخراج وتعبئة الخانات المكتشفة بنجاح.',
         ),
       ),
@@ -1154,8 +1184,7 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
 
     setState(() => _isSaving = true);
 
-    // إذا كانت الحركة ديناً نلغي البند حتى لا يؤثر على الميزانيات إطلاقاً
-    final bool isDebt = (_movementType == 'دين_على_الغير');
+    final bool bypassBudget = (_movementType == 'دين_على_الغير' || _movementType == 'استرداد_بطاقة');
 
     final payload = {
       "date": DateFormat('yyyy-MM-dd').format(_selectedDate),
@@ -1165,9 +1194,9 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
       "account_id": _selectedAccountId ?? (widget.accounts.isNotEmpty ? widget.accounts.first['id'] : ""),
       "card_id": _selectedCardId ?? "",
       "description": _notesController.text.trim(),
-      "category_id": isDebt ? "" : (_selectedTempMapId == null ? (_selectedCategoryId ?? "") : ""),
-      "temp_map_id": isDebt ? "" : (_selectedTempMapId ?? ""),
-      "temp_subcat_id": isDebt ? "" : (_selectedTempMapId != null ? (_selectedCategoryId ?? "") : ""),
+      "category_id": bypassBudget ? "" : (_selectedTempMapId == null ? (_selectedCategoryId ?? "") : ""),
+      "temp_map_id": bypassBudget ? "" : (_selectedTempMapId ?? ""),
+      "temp_subcat_id": bypassBudget ? "" : (_selectedTempMapId != null ? (_selectedCategoryId ?? "") : ""),
       "user": "${widget.currentUser} (تطبيق)"
     };
 
@@ -1224,6 +1253,8 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
   Widget build(BuildContext context) {
     final currentCategories = _getFilteredCategories();
     final bool isDebt = (_movementType == 'دين_على_الغير');
+    final bool isRefund = (_movementType == 'استرداد_بطاقة');
+    final bool bypassBudget = (isDebt || isRefund);
 
     return SingleChildScrollView(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
@@ -1303,13 +1334,16 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
                   decoration: _fieldStyle('نوع الحركة'),
                   items: _movementTypes.map((t) {
                     final isDebtOption = (t['value'] == 'دين_على_الغير');
+                    final isRefundOption = (t['value'] == 'استرداد_بطاقة');
                     return DropdownMenuItem(
                       value: t['value'],
                       child: Text(
                         t['label']!,
                         style: TextStyle(
-                          color: isDebtOption ? Colors.blue.shade800 : Colors.black87,
-                          fontWeight: isDebtOption ? FontWeight.bold : FontWeight.normal,
+                          color: isRefundOption
+                              ? Colors.green.shade800
+                              : (isDebtOption ? Colors.blue.shade800 : Colors.black87),
+                          fontWeight: (isDebtOption || isRefundOption) ? FontWeight.bold : FontWeight.normal,
                         ),
                       ),
                     );
@@ -1318,7 +1352,7 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
                     if (val != null) {
                       setState(() {
                         _movementType = val;
-                        if (val == 'دين_على_الغير') {
+                        if (val == 'دين_على_الغير' || val == 'استرداد_بطاقة') {
                           _selectedCategoryId = null;
                           _selectedTempMapId = null;
                           _paymentMethod = 'بطاقة ائتمانية';
@@ -1343,7 +1377,6 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
           ),
           const SizedBox(height: 12),
 
-          // إذا كانت الحركة ديناً / ذمة، نعرض بطاقة تنبيه توضيحية ونخفي خيارات الميزانية
           if (isDebt) ...[
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
@@ -1360,6 +1393,28 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
                     child: Text(
                       'حركة دين/ذمة: تُسجل على البطاقة الائتمانية دون ربطها بأي بند صرف ودون أن تُحسب ضمن ميزانيتك الشخصية.',
                       style: TextStyle(fontSize: 11.5, color: Colors.blue.shade900, fontWeight: FontWeight.bold),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+          ] else if (isRefund) ...[
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              decoration: BoxDecoration(
+                color: Colors.green.shade50,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: Colors.green.shade200),
+              ),
+              child: Row(
+                children: [
+                  Icon(Icons.savings_outlined, color: Colors.green.shade800, size: 20),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'استرداد / كاش باك بطاقة: يُخصم تلقائياً من الرصيد المستحق للبطاقة الائتمانية دون التأثير على رصيد الحساب الجاري.',
+                      style: TextStyle(fontSize: 11.5, color: Colors.green.shade900, fontWeight: FontWeight.bold),
                     ),
                   ),
                 ],
@@ -1456,8 +1511,10 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
           TextField(
             controller: _notesController,
             style: const TextStyle(color: Colors.black87),
-            decoration: _fieldStyle('البيان / سبب الشراء').copyWith(
-              hintText: isDebt ? 'مثال: مشتريات صيدلية (دين على زوجتي)' : 'مثال: وقود، تموينات...',
+            decoration: _fieldStyle('البيان / سبب الحركة').copyWith(
+              hintText: isRefund
+                  ? 'مثال: كاش باك شهري / عكس عملية'
+                  : (isDebt ? 'مثال: مشتريات صيدلية (دين على زوجتي)' : 'مثال: وقود، تموينات...'),
               hintStyle: const TextStyle(fontSize: 12, color: Colors.black38),
             ),
           ),
@@ -1465,7 +1522,9 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
 
           ElevatedButton.icon(
             style: ElevatedButton.styleFrom(
-              backgroundColor: isDebt ? Colors.blue.shade800 : const Color(0xFF0F4C81),
+              backgroundColor: isRefund
+                  ? Colors.green.shade700
+                  : (isDebt ? Colors.blue.shade800 : const Color(0xFF0F4C81)),
               padding: const EdgeInsets.symmetric(vertical: 14),
               elevation: 2,
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
@@ -1474,7 +1533,11 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
                 ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
                 : const Icon(Icons.check, color: Colors.white),
             label: Text(
-              _isSaving ? 'جاري الحفظ...' : (isDebt ? 'حفظ الحركة كـ (دين / ذمة)' : 'حفظ الحركة المالية'),
+              _isSaving
+                  ? 'جاري الحفظ...'
+                  : (isRefund
+                      ? 'حفظ كـ (استرداد / كاش باك بطاقة)'
+                      : (isDebt ? 'حفظ الحركة كـ (دين / ذمة)' : 'حفظ الحركة المالية')),
               style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Colors.white),
             ),
             onPressed: _isSaving ? null : _submitData,
@@ -1506,7 +1569,7 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
 // -------------------------------------------------------------
 class BankTransferScreen extends StatefulWidget {
   final String currentUser;
-  final List<Map<String, String>> accounts;
+  final List> accounts;
   final VoidCallback onSuccess;
 
   const BankTransferScreen({

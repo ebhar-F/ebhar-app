@@ -55,7 +55,7 @@ class EbharApp extends StatelessWidget {
 }
 
 // -------------------------------------------------------------
-// إدارة طابور الحركات غير المرسلة
+// إدارة طابور الحركات غير المرسلة (يدعم الإدخال المفرد والمتعدد)
 // -------------------------------------------------------------
 class OfflineManager {
   static Future<List<Map<String, dynamic>>> getQueue() async {
@@ -71,6 +71,16 @@ class OfflineManager {
     await prefs.setStringList(kOfflineQueueKey, list);
   }
 
+  static Future<void> enqueueAll(List<Map<String, dynamic>> txns) async {
+    if (txns.isEmpty) return;
+    final prefs = await SharedPreferences.getInstance();
+    final list = prefs.getStringList(kOfflineQueueKey) ?? [];
+    for (final txn in txns) {
+      list.add(json.encode(txn));
+    }
+    await prefs.setStringList(kOfflineQueueKey, list);
+  }
+
   static Future<void> removeAt(int index) async {
     final prefs = await SharedPreferences.getInstance();
     final list = prefs.getStringList(kOfflineQueueKey) ?? [];
@@ -82,7 +92,7 @@ class OfflineManager {
 }
 
 // -------------------------------------------------------------
-// محرك حوكمة وتحليل الرسائل البنكية الذكي (Smart Bank SMS Parser)
+// محرك حوكمة وتحليل الرسائل البنكية الذكي (مفرد + متعدد)
 // -------------------------------------------------------------
 class ParsedBankResult {
   final double? amount;
@@ -92,6 +102,7 @@ class ParsedBankResult {
   final String? cardLast4;
   final String? accountLast4;
   final String? bankHint;
+  final String rawSnippet;
 
   ParsedBankResult({
     this.amount,
@@ -101,10 +112,58 @@ class ParsedBankResult {
     this.cardLast4,
     this.accountLast4,
     this.bankHint,
+    this.rawSnippet = '',
   });
 }
 
 class BankSmsGovernanceParser {
+  /// تقسيم النص المنسوخ إلى رسائل بنكية مستقلة عند لصق عدة رسائل معاً
+  static List<String> splitMultipleSms(String rawText) {
+    final cleaned = rawText.trim();
+    if (cleaned.isEmpty) return [];
+
+    // 1. إذا كان هناك سطر فارغ مزدوج يفصل الرسائل (النمط الأكثر شيوعاً عند النسخ من تطبيق الرسائل)
+    final doubleNewlineBlocks = cleaned
+        .split(RegExp(r'\n\s*\n+'))
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+
+    if (doubleNewlineBlocks.length > 1) {
+      // التحقق من أن كل كتلة تحتوي على مبلغ أو دلالة بنكية وليست مجرد سطور من نفس الرسالة
+      final validBlocks = doubleNewlineBlocks.where((b) => RegExp(r'[0-9]+(?:\.[0-9]+)?').hasMatch(b)).toList();
+      if (validBlocks.length > 1) {
+        return validBlocks;
+      }
+    }
+
+    // 2. التقسيم الذكي بناءً على بدايات الرسائل البنكية السعودية المعروفة
+    final starterRegex = RegExp(
+      r'(?:^|\n)(?=(?:\[[^\]]+\]\s*)?(?:شراء|عملية شراء|عملية مدى|مدى|حوالة واردة|حوالة صادرة|حوالة داخلية|حوالة محلية|حوالة سريعة|إيداع|ايداع|سداد|عكس عملية|عكس عمليه|استرداد|إسترداد|استرجاع|كاش باك|Purchase|POS|Transfer|Refund|Reversal|Alinma|AlRajhi|SNB|AlBilad|BSF))',
+      caseSensitive: false,
+    );
+
+    final parts = cleaned
+        .split(starterRegex)
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty && RegExp(r'[0-9]+(?:\.[0-9]+)?').hasMatch(e))
+        .toList();
+
+    if (parts.length > 1) {
+      return parts;
+    }
+
+    return [cleaned];
+  }
+
+  static List<ParsedBankResult> parseBatch(String rawText) {
+    final segments = splitMultipleSms(rawText);
+    return segments
+        .map((seg) => parse(seg))
+        .where((res) => res.amount != null && res.amount! > 0)
+        .toList();
+  }
+
   static ParsedBankResult parse(String sms) {
     final text = sms.trim();
     final lowerText = text.toLowerCase();
@@ -164,7 +223,7 @@ class BankSmsGovernanceParser {
         lowerText.contains('visa') ||
         lowerText.contains('mastercard');
 
-    // 3. تحديد نوع الحركة وطريقة الدفع (نفس منطق التطبيق الأصلي + الاسترداد)
+    // 3. تحديد نوع الحركة وطريقة الدفع
     if (isRefundOrCashback) {
       mType = 'استرداد_بطاقة';
       pMethod = isCreditCard ? 'بطاقة ائتمانية' : 'بطاقة مدى';
@@ -194,7 +253,7 @@ class BankSmsGovernanceParser {
       pMethod = 'بطاقة مدى';
     }
 
-    // 4. استخراج اسم المتجر أو المستفيد بدقة (مع تجنب التقاط "مبلغ" كحرف "لـ" أو "من")
+    // 4. استخراج اسم المتجر أو المستفيد بدقة
     final lines = text.split(RegExp(r'[\r\n]+'));
     for (var line in lines) {
       final trimmedLine = line.trim();
@@ -217,7 +276,6 @@ class BankSmsGovernanceParser {
       }
     }
 
-    // إذا لم يُعثر في بداية الأسطر، نبحث بحدود كلمات واضحة (Word Boundaries)
     if (desc.isEmpty) {
       final descMatch = RegExp(
         r'(?:^|\s)(?:لدى|إلى|الى|لـ|المستفيد)\s*[:\-]?\s*([^\n\r\*]+)',
@@ -227,7 +285,6 @@ class BankSmsGovernanceParser {
       }
     }
 
-    // إذا كانت حوالة واردة ولم يُستخرج الاسم بعد، نبحث بعد كلمة "من "
     if (desc.isEmpty && mType == 'دخل') {
       final fromMatch = RegExp(r'(?:^|\s)من\s+([^\n\r\*]+)').firstMatch(text);
       if (fromMatch != null) {
@@ -238,7 +295,6 @@ class BankSmsGovernanceParser {
       }
     }
 
-    // تنظيف الوصف من ذيول الرسالة البنكية
     desc = desc
         .replaceAll(
           RegExp(
@@ -249,7 +305,6 @@ class BankSmsGovernanceParser {
         )
         .trim();
 
-    // وصف افتراضي نظيف للحالات الخاصة إذا لم يكن هناك اسم متجر/مستفيد
     if (desc.isEmpty) {
       if (isRefundOrCashback) {
         desc = (text.contains('استرجاع نقدي') || text.contains('كاش باك') || lowerText.contains('cashback'))
@@ -275,7 +330,6 @@ class BankSmsGovernanceParser {
       accountLast4 = accExplicit.group(1);
     }
 
-    // إذا لم تُذكر كلمة "بطاقة" أو "حساب" صراحةً، نلتقط النمط العام **XXXX أو XXXX*
     if (cardLast4 == null && accountLast4 == null) {
       final genericMatch1 = RegExp(r'(?:\*+)([0-9]{4})').firstMatch(text);
       final genericMatch2 = RegExp(r'([0-9]{4})(?:\*+)').firstMatch(text);
@@ -297,6 +351,7 @@ class BankSmsGovernanceParser {
       cardLast4: cardLast4,
       accountLast4: accountLast4,
       bankHint: bankHint,
+      rawSnippet: text.length > 80 ? '${text.substring(0, 80)}...' : text,
     );
   }
 }
@@ -667,7 +722,7 @@ class _BiometricPromptScreenState extends State<BiometricPromptScreen> {
 }
 
 // -------------------------------------------------------------
-// 3. الشاشة الرئيسية المشتركة مع المزامنة التلقائية اللحظية
+// 3. الشاشة الرئيسية مع المزامنة التلقائية الصامتة (Background Sync)
 // -------------------------------------------------------------
 class MainDashboard extends StatefulWidget {
   final Map<String, dynamic> currentUser;
@@ -682,8 +737,10 @@ class _MainDashboardState extends State<MainDashboard> {
   bool _isLoading = true;
   int _pendingCount = 0;
   bool _isSyncing = false;
+  bool _rapidBatchMode = false; // وضع الإدخال المتتالي السريع (تجميع قبل الرفع)
   StreamSubscription<ConnectivityResult>? _connSub;
   Timer? _autoSyncTimer;
+  Timer? _debounceSyncTimer;
 
   List<Map<String, String>> _accountsList = [];
   List<Map<String, dynamic>> _cardsList = [];
@@ -703,19 +760,34 @@ class _MainDashboardState extends State<MainDashboard> {
   void dispose() {
     _connSub?.cancel();
     _autoSyncTimer?.cancel();
+    _debounceSyncTimer?.cancel();
     super.dispose();
   }
 
   void _setupAutoSync() {
     _connSub = Connectivity().onConnectivityChanged.listen((result) {
-      if (result != ConnectivityResult.none) {
+      if (result != ConnectivityResult.none && !_rapidBatchMode) {
         _syncAllPending();
       }
     });
 
     _autoSyncTimer = Timer.periodic(const Duration(seconds: 15), (_) async {
+      if (_rapidBatchMode) return;
       final queue = await OfflineManager.getQueue();
       if (queue.isNotEmpty && !_isSyncing) {
+        _syncAllPending();
+      }
+    });
+  }
+
+  /// جدولة مزامنة صامتة بعد 3 ثوانٍ في الوضع العادي (Optimistic Background Sync)
+  void _triggerOptimisticSync() {
+    _updatePendingCount();
+    if (_rapidBatchMode) return; // في وضع التجميع، ننتظر ضغطة الإرسال أو إغلاق الوضع
+
+    _debounceSyncTimer?.cancel();
+    _debounceSyncTimer = Timer(const Duration(seconds: 3), () {
+      if (!_rapidBatchMode && !_isSyncing) {
         _syncAllPending();
       }
     });
@@ -741,7 +813,7 @@ class _MainDashboardState extends State<MainDashboard> {
         'payload': json.encode(queue),
       });
 
-      final res = await http.get(uri).timeout(const Duration(seconds: 15));
+      final res = await http.get(uri).timeout(const Duration(seconds: 20));
       final data = json.decode(res.body);
 
       if (data['ok'] == true) {
@@ -758,10 +830,15 @@ class _MainDashboardState extends State<MainDashboard> {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
               backgroundColor: Colors.teal,
-              content: Text('تمت مزامنة $count حركات معاً وتوليد التقرير المجمّع بنجاح! 🎉'),
+              content: Text(
+                count == 1
+                    ? 'تمت مزامنة الحركة مع السيرفر بنجاح ✓'
+                    : 'تمت مزامنة $count حركات معاً وتوليد التقرير المجمّع بنجاح! 🎉',
+              ),
             ),
           );
-          _fetchSystemData();
+          // تحديث صامت لبيانات النظام في الخلفية دون تجميد الشاشة
+          _fetchSystemData(silent: true);
         }
       } else {
         throw Exception(data['error']);
@@ -791,15 +868,19 @@ class _MainDashboardState extends State<MainDashboard> {
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
                       Text(
-                        'الحركات المعلقة للرفع (${queue.length})',
+                        'الحركات المجمّعة للرفع (${queue.length})',
                         style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16, color: Color(0xFF0F4C81)),
                       ),
                       if (queue.isNotEmpty)
-                        TextButton.icon(
+                        ElevatedButton.icon(
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: const Color(0xFF0F4C81),
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                          ),
                           icon: _isSyncing
-                              ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
-                              : const Icon(Icons.cloud_upload, size: 18),
-                          label: const Text('إرسال الكل الآن'),
+                              ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
+                              : const Icon(Icons.cloud_upload, size: 18, color: Colors.white),
+                          label: const Text('إرسال الكل الآن', style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold)),
                           onPressed: _isSyncing
                               ? null
                               : () async {
@@ -826,8 +907,8 @@ class _MainDashboardState extends State<MainDashboard> {
                           return ListTile(
                             contentPadding: EdgeInsets.zero,
                             leading: CircleAvatar(
-                              backgroundColor: Colors.orange.shade100,
-                              child: const Icon(Icons.wifi_off, color: Colors.orange, size: 20),
+                              backgroundColor: Colors.teal.shade50,
+                              child: Text('${idx + 1}', style: const TextStyle(color: Color(0xFF0F4C81), fontWeight: FontWeight.bold, fontSize: 12)),
                             ),
                             title: Text(item['description']?.toString().isNotEmpty == true ? item['description'] : 'بدون بيان', style: const TextStyle(fontWeight: FontWeight.bold)),
                             subtitle: Text('${item['date']} | ${item['type'] ?? 'مصروف'} | ${item['payment_method']}'),
@@ -873,8 +954,10 @@ class _MainDashboardState extends State<MainDashboard> {
     return (id != null && id.toString().isNotEmpty) ? id.toString() : 'id_$fallbackIndex';
   }
 
-  Future<void> _fetchSystemData() async {
-    setState(() => _isLoading = true);
+  Future<void> _fetchSystemData({bool silent = false}) async {
+    if (!silent) {
+      setState(() => _isLoading = true);
+    }
     final prefs = await SharedPreferences.getInstance();
 
     try {
@@ -895,7 +978,7 @@ class _MainDashboardState extends State<MainDashboard> {
         return;
       }
     } finally {
-      if (mounted) setState(() => _isLoading = false);
+      if (mounted && !silent) setState(() => _isLoading = false);
     }
   }
 
@@ -940,6 +1023,7 @@ class _MainDashboardState extends State<MainDashboard> {
       if (name.isNotEmpty) parsedTempSub.add({'id': _extractId(rawTempSub[i], i), 'name': name, 'map_id': mapId});
     }
 
+    if (!mounted) return;
     setState(() {
       _accountsList = parsedAccounts;
       _cardsList = parsedCards;
@@ -975,15 +1059,26 @@ class _MainDashboardState extends State<MainDashboard> {
         ),
         centerTitle: false,
         actions: [
+          if (_isSyncing)
+            const Padding(
+              padding: EdgeInsets.symmetric(horizontal: 8),
+              child: Center(
+                child: SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2, color: Colors.amberAccent),
+                ),
+              ),
+            ),
           Stack(
             alignment: Alignment.center,
             children: [
               IconButton(
                 icon: Icon(
-                  _pendingCount > 0 ? Icons.cloud_queue : Icons.cloud_done,
+                  _pendingCount > 0 ? Icons.cloud_upload : Icons.cloud_done,
                   color: _pendingCount > 0 ? Colors.amberAccent : Colors.white70,
                 ),
-                tooltip: 'المهام المعلقة',
+                tooltip: 'الحركات المجمّعة للرفع',
                 onPressed: _showPendingQueueSheet,
               ),
               if (_pendingCount > 0)
@@ -1041,24 +1136,45 @@ class _MainDashboardState extends State<MainDashboard> {
           : Column(
               children: [
                 if (_pendingCount > 0)
-                  InkWell(
-                    onTap: _showPendingQueueSheet,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                      color: Colors.amber.shade100,
-                      child: Row(
-                        children: [
-                          const Icon(Icons.wifi_off, size: 16, color: Colors.orange),
-                          const SizedBox(width: 8),
-                          Expanded(
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                    color: _rapidBatchMode ? Colors.teal.shade50 : Colors.amber.shade100,
+                    child: Row(
+                      children: [
+                        Icon(
+                          _rapidBatchMode ? Icons.layers : Icons.sync,
+                          size: 18,
+                          color: _rapidBatchMode ? Colors.teal.shade800 : Colors.orange.shade900,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: InkWell(
+                            onTap: _showPendingQueueSheet,
                             child: Text(
-                              'لديك $_pendingCount حركة معلقة بانتظار الإرسال للسيرفر',
-                              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.brown),
+                              _rapidBatchMode
+                                  ? 'تم تجميع $_pendingCount حركات (اضغط للمراجعة أو الإرسال)'
+                                  : (_isSyncing
+                                      ? 'جاري مزامنة $_pendingCount حركات في الخلفية...'
+                                      : 'لديك $_pendingCount حركات جاهزة للإرسال'),
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.bold,
+                                color: _rapidBatchMode ? Colors.teal.shade900 : Colors.brown,
+                              ),
                             ),
                           ),
-                          const Text('عرض وإرسال', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Color(0xFF0F4C81))),
-                        ],
-                      ),
+                        ),
+                        ElevatedButton.icon(
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: const Color(0xFF0F4C81),
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                            minimumSize: const Size(0, 30),
+                          ),
+                          icon: const Icon(Icons.send, size: 14, color: Colors.white),
+                          label: Text('إرسال ($_pendingCount)', style: const TextStyle(fontSize: 11, color: Colors.white, fontWeight: FontWeight.bold)),
+                          onPressed: _isSyncing ? null : _syncAllPending,
+                        ),
+                      ],
                     ),
                   ),
                 Expanded(
@@ -1072,16 +1188,25 @@ class _MainDashboardState extends State<MainDashboard> {
                         categories: _categoriesList,
                         tempMaps: _tempMapsList,
                         tempSubCategories: _tempSubCategoriesList,
-                        onSuccess: () {
-                          _fetchSystemData();
-                          _updatePendingCount();
+                        rapidBatchMode: _rapidBatchMode,
+                        onToggleRapidMode: (val) {
+                          setState(() => _rapidBatchMode = val);
+                          if (!val && _pendingCount > 0) {
+                            _syncAllPending();
+                          }
                         },
-                        onOfflineSaved: _updatePendingCount,
+                        onQueued: _triggerOptimisticSync,
+                        onBatchQueued: () async {
+                          await _updatePendingCount();
+                          if (!_rapidBatchMode) {
+                            _syncAllPending();
+                          }
+                        },
                       ),
                       BankTransferScreen(
                         currentUser: userName,
                         accounts: _accountsList,
-                        onSuccess: _fetchSystemData,
+                        onSuccess: () => _fetchSystemData(silent: true),
                       ),
                     ],
                   ),
@@ -1105,7 +1230,32 @@ class _MainDashboardState extends State<MainDashboard> {
 }
 
 // -------------------------------------------------------------
-// 4. شاشة تسجيل حركة مع ميزة اللصق الذكي وحوكمة الحقول ودعم الدين والاسترداد
+// نموذج عنصر في شاشة المعاينة المتعددة
+// -------------------------------------------------------------
+class _BulkDraftItem {
+  bool selected;
+  double amount;
+  String description;
+  String movementType;
+  String paymentMethod;
+  String? accountId;
+  String? cardId;
+  String? categoryId;
+
+  _BulkDraftItem({
+    this.selected = true,
+    required this.amount,
+    required this.description,
+    required this.movementType,
+    required this.paymentMethod,
+    this.accountId,
+    this.cardId,
+    this.categoryId,
+  });
+}
+
+// -------------------------------------------------------------
+// 4. شاشة تسجيل حركة (الإدخال السريع + اللصق المتعدد + المزامنة الفورية)
 // -------------------------------------------------------------
 class TransactionEntryScreen extends StatefulWidget {
   final String currentUser;
@@ -1114,8 +1264,10 @@ class TransactionEntryScreen extends StatefulWidget {
   final List<Map<String, String>> categories;
   final List<Map<String, String>> tempMaps;
   final List<Map<String, dynamic>> tempSubCategories;
-  final VoidCallback onSuccess;
-  final VoidCallback onOfflineSaved;
+  final bool rapidBatchMode;
+  final ValueChanged<bool> onToggleRapidMode;
+  final VoidCallback onQueued;
+  final Future<void> Function() onBatchQueued;
 
   const TransactionEntryScreen({
     super.key,
@@ -1125,8 +1277,10 @@ class TransactionEntryScreen extends StatefulWidget {
     required this.categories,
     required this.tempMaps,
     required this.tempSubCategories,
-    required this.onSuccess,
-    required this.onOfflineSaved,
+    required this.rapidBatchMode,
+    required this.onToggleRapidMode,
+    required this.onQueued,
+    required this.onBatchQueued,
   });
 
   @override
@@ -1137,7 +1291,6 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
   final _amountController = TextEditingController();
   final _notesController = TextEditingController();
   DateTime _selectedDate = DateTime.now();
-  bool _isSaving = false;
 
   String _movementType = 'مصروف'; // 'مصروف' | 'دخل' | 'دين_على_الغير' | 'استرداد_بطاقة'
   String _paymentMethod = 'بطاقة مدى';
@@ -1178,34 +1331,119 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
     return widget.categories;
   }
 
+  String? _guessCategory(String desc, String fullText) {
+    if (desc.isEmpty || widget.categories.isEmpty) return null;
+    final descUpper = desc.toUpperCase();
+    for (var cat in widget.categories) {
+      final catName = (cat['name'] ?? '').toUpperCase();
+      if ((descUpper.contains('GRO') || descUpper.contains('أسواق') || descUpper.contains('تموينات') || descUpper.contains('بنده') || descUpper.contains('العثيم')) &&
+          (catName.contains('معيشة') || catName.contains('تموينات') || catName.contains('فضل'))) {
+        return cat['id'];
+      } else if ((descUpper.contains('GAS') || descUpper.contains('محطة') || descUpper.contains('وقود') || descUpper.contains('الدريس') || descUpper.contains('ساسكو')) &&
+          (catName.contains('سيارة') || catName.contains('وقود'))) {
+        return cat['id'];
+      } else if ((fullText.contains('ايمان') || fullText.contains('بنات')) &&
+          (catName.contains('أولاد') || catName.contains('اولاد') || catName.contains('بنات'))) {
+        return cat['id'];
+      }
+    }
+    return null;
+  }
+
+  Map<String, String?> _resolveAccountAndCard(ParsedBankResult result) {
+    String? cardId;
+    String? accId;
+    String resolvedMethod = result.paymentMethod;
+    bool cardMatched = false;
+
+    if (result.cardLast4 != null && widget.cards.isNotEmpty) {
+      final foundCard = widget.cards.firstWhere(
+        (c) => c['last4'].toString().trim() == result.cardLast4!.trim() ||
+               c['name'].toString().contains(result.cardLast4!),
+        orElse: () => {},
+      );
+
+      if (foundCard.isNotEmpty) {
+        cardMatched = true;
+        cardId = foundCard['id'].toString();
+        if (foundCard['account_id'] != null && foundCard['account_id'].toString().isNotEmpty) {
+          accId = foundCard['account_id'].toString();
+        }
+        if (foundCard['name'].toString().contains('ائتمانية') ||
+            foundCard['name'].toString().contains('فيزا') ||
+            foundCard['name'].toString().contains('كاش باك')) {
+          resolvedMethod = 'بطاقة ائتمانية';
+        }
+      }
+    }
+
+    if (!cardMatched && (resolvedMethod == 'بطاقة ائتمانية' || result.movementType == 'استرداد_بطاقة') && widget.cards.isNotEmpty) {
+      final creditCard = widget.cards.firstWhere(
+        (c) => c['name'].toString().contains('ائتمانية') ||
+               c['name'].toString().contains('فيزا') ||
+               c['name'].toString().contains('كاش باك') ||
+               c['name'].toString().contains('بلاتينية'),
+        orElse: () => widget.cards.first,
+      );
+      cardId = creditCard['id'].toString();
+      if (creditCard['account_id'] != null && creditCard['account_id'].toString().isNotEmpty) {
+        accId = creditCard['account_id'].toString();
+      }
+    } else if (!cardMatched && resolvedMethod == 'حوالة بنكية') {
+      cardId = '';
+    }
+
+    if (result.accountLast4 != null && widget.accounts.isNotEmpty) {
+      final foundAcc = widget.accounts.firstWhere(
+        (a) => a['name'].toString().contains(result.accountLast4!),
+        orElse: () => {},
+      );
+      if (foundAcc.isNotEmpty) {
+        accId = foundAcc['id'];
+      }
+    }
+
+    if (accId == null && result.bankHint != null && widget.accounts.isNotEmpty) {
+      final foundBankAcc = widget.accounts.firstWhere(
+        (a) => a['name'].toString().contains(result.bankHint!),
+        orElse: () => {},
+      );
+      if (foundBankAcc.isNotEmpty) {
+        accId = foundBankAcc['id'];
+      }
+    }
+
+    if ((accId == null || accId.isEmpty) && widget.accounts.isNotEmpty) {
+      final defaultAcc = widget.accounts.firstWhere(
+        (a) => a['name'].toString().contains('الإنماء') || a['name'].toString().contains('الانماء'),
+        orElse: () => widget.accounts.first,
+      );
+      accId = defaultAcc['id'];
+    }
+
+    return {
+      'accountId': accId,
+      'cardId': cardId,
+      'paymentMethod': resolvedMethod,
+    };
+  }
+
   void _applyPastedSms(String text) {
     if (text.trim().isEmpty) return;
 
-    final result = BankSmsGovernanceParser.parse(text);
+    // إذا اكتشف المحرك وجود أكثر من رسالة في الحافظة، نفتح مباشرة شاشة اللصق المتعدد!
+    final multiResults = BankSmsGovernanceParser.parseBatch(text);
+    if (multiResults.length > 1) {
+      _openBulkSmsModal(multiResults, text);
+      return;
+    }
 
-    // البحث الذكي عن التصنيف إذا لم تكن الحركة ديناً أو استرداداً
+    final result = BankSmsGovernanceParser.parse(text);
+    final resolved = _resolveAccountAndCard(result);
+
     String? matchedCategory;
-    if (_movementType != 'دين_على_الغير' &&
-        result.movementType != 'استرداد_بطاقة' &&
-        result.description.isNotEmpty &&
-        widget.categories.isNotEmpty) {
-      final descUpper = result.description.toUpperCase();
-      for (var cat in widget.categories) {
-        final catName = (cat['name'] ?? '').toUpperCase();
-        if ((descUpper.contains('GRO') || descUpper.contains('أسواق') || descUpper.contains('تموينات') || descUpper.contains('بنده')) &&
-            (catName.contains('معيشة') || catName.contains('تموينات') || catName.contains('فضل'))) {
-          matchedCategory = cat['id'];
-          break;
-        } else if ((descUpper.contains('GAS') || descUpper.contains('محطة') || descUpper.contains('وقود')) &&
-            (catName.contains('سيارة') || catName.contains('وقود'))) {
-          matchedCategory = cat['id'];
-          break;
-        } else if ((text.contains('ايمان') || text.contains('بنات')) &&
-            (catName.contains('أولاد') || catName.contains('اولاد') || catName.contains('بنات'))) {
-          matchedCategory = cat['id'];
-          break;
-        }
-      }
+    if (_movementType != 'دين_على_الغير' && result.movementType != 'استرداد_بطاقة') {
+      matchedCategory = _guessCategory(result.description, text);
     }
 
     setState(() {
@@ -1219,77 +1457,9 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
       if (_movementType != 'دين_على_الغير') {
         _movementType = result.movementType;
       }
-      _paymentMethod = result.paymentMethod;
-
-      // 1. مطابقة البطاقة عبر آخر 4 أرقام أو نوع البطاقة
-      bool cardMatched = false;
-      if (result.cardLast4 != null && widget.cards.isNotEmpty) {
-        final foundCard = widget.cards.firstWhere(
-          (c) => c['last4'].toString().trim() == result.cardLast4!.trim() ||
-                 c['name'].toString().contains(result.cardLast4!),
-          orElse: () => {},
-        );
-
-        if (foundCard.isNotEmpty) {
-          cardMatched = true;
-          _selectedCardId = foundCard['id'].toString();
-          if (foundCard['account_id'] != null && foundCard['account_id'].toString().isNotEmpty) {
-            _selectedAccountId = foundCard['account_id'].toString();
-          }
-          if (foundCard['name'].toString().contains('ائتمانية') ||
-              foundCard['name'].toString().contains('فيزا') ||
-              foundCard['name'].toString().contains('كاش باك')) {
-            _paymentMethod = 'بطاقة ائتمانية';
-          }
-        }
-      }
-
-      // 2. إذا لم تُطابق البطاقة بالرقم وكانت الحركة بطاقة ائتمانية أو استرداد بطاقة، نختار البطاقة الائتمانية المسجلة
-      if (!cardMatched && (_paymentMethod == 'بطاقة ائتمانية' || _movementType == 'استرداد_بطاقة') && widget.cards.isNotEmpty) {
-        final creditCard = widget.cards.firstWhere(
-          (c) => c['name'].toString().contains('ائتمانية') ||
-                 c['name'].toString().contains('فيزا') ||
-                 c['name'].toString().contains('كاش باك') ||
-                 c['name'].toString().contains('بلاتينية'),
-          orElse: () => widget.cards.first,
-        );
-        _selectedCardId = creditCard['id'].toString();
-        if (creditCard['account_id'] != null && creditCard['account_id'].toString().isNotEmpty) {
-          _selectedAccountId = creditCard['account_id'].toString();
-        }
-      } else if (!cardMatched && _paymentMethod == 'حوالة بنكية') {
-        _selectedCardId = '';
-      }
-
-      // 3. مطابقة الحساب البنكي عبر آخر 4 أرقام أو تلميح اسم البنك
-      if (result.accountLast4 != null && widget.accounts.isNotEmpty) {
-        final foundAcc = widget.accounts.firstWhere(
-          (a) => a['name'].toString().contains(result.accountLast4!),
-          orElse: () => {},
-        );
-        if (foundAcc.isNotEmpty) {
-          _selectedAccountId = foundAcc['id'];
-        }
-      }
-
-      if (_selectedAccountId == null && result.bankHint != null && widget.accounts.isNotEmpty) {
-        final foundBankAcc = widget.accounts.firstWhere(
-          (a) => a['name'].toString().contains(result.bankHint!),
-          orElse: () => {},
-        );
-        if (foundBankAcc.isNotEmpty) {
-          _selectedAccountId = foundBankAcc['id'];
-        }
-      }
-
-      // 4. تعيين الحساب الافتراضي (الإنماء أو أول حساب) لضمان عدم بقاء الحساب فارغاً أبداً
-      if ((_selectedAccountId == null || _selectedAccountId!.isEmpty) && widget.accounts.isNotEmpty) {
-        final defaultAcc = widget.accounts.firstWhere(
-          (a) => a['name'].toString().contains('الإنماء') || a['name'].toString().contains('الانماء'),
-          orElse: () => widget.accounts.first,
-        );
-        _selectedAccountId = defaultAcc['id'];
-      }
+      _paymentMethod = resolved['paymentMethod'] ?? result.paymentMethod;
+      _selectedCardId = resolved['cardId'];
+      _selectedAccountId = resolved['accountId'];
 
       if (_movementType == 'دين_على_الغير' || _movementType == 'استرداد_بطاقة') {
         _selectedCategoryId = null;
@@ -1301,24 +1471,308 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
 
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
+        duration: const Duration(seconds: 2),
         backgroundColor: _movementType == 'استرداد_بطاقة' ? Colors.green.shade700 : Colors.teal,
         content: Text(
           result.amount != null
-              ? 'تم استخراج البيانات (${_movementType == 'استرداد_بطاقة' ? 'استرداد بطاقة' : _movementType}): ${result.amount} ر.س | ${result.description}'
-              : 'تم استخراج وتعبئة الخانات المكتشفة بنجاح.',
+              ? 'تم استخراج: ${result.amount} ر.س | ${result.description}'
+              : 'تم استخراج وتعبئة الخانات المكتشفة.',
         ),
       ),
     );
   }
 
-  Future<void> _submitData() async {
+  /// نافذة المعاينة والاعتماد السريع لـ 6 أو 8 رسائل دفعة واحدة
+  void _openBulkSmsModal(List<ParsedBankResult> parsedList, String fullRawText) {
+    final segments = BankSmsGovernanceParser.splitMultipleSms(fullRawText);
+    final drafts = <_BulkDraftItem>[];
+
+    for (int i = 0; i < parsedList.length; i++) {
+      final res = parsedList[i];
+      final segText = i < segments.length ? segments[i] : res.rawSnippet;
+      final resolved = _resolveAccountAndCard(res);
+      final bypassBudget = (res.movementType == 'استرداد_بطاقة');
+      final catId = bypassBudget ? null : _guessCategory(res.description, segText);
+
+      drafts.add(_BulkDraftItem(
+        selected: true,
+        amount: res.amount ?? 0.0,
+        description: res.description,
+        movementType: res.movementType,
+        paymentMethod: resolved['paymentMethod'] ?? res.paymentMethod,
+        accountId: resolved['accountId'],
+        cardId: resolved['cardId'],
+        categoryId: catId,
+      ));
+    }
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFFF4F6F9),
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(18))),
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (context, setModalState) {
+            final selectedCount = drafts.where((d) => d.selected).length;
+            final totalSelectedAmt = drafts.where((d) => d.selected).fold<double>(0, (sum, d) => sum + d.amount);
+
+            return DraggableScrollableSheet(
+              initialChildSize: 0.85,
+              minChildSize: 0.5,
+              maxChildSize: 0.95,
+              expand: false,
+              builder: (_, scrollController) {
+                return Column(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.fromLTRB(16, 14, 16, 10),
+                      decoration: const BoxDecoration(
+                        color: Color(0xFF0F4C81),
+                        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+                      ),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.auto_awesome, color: Colors.amberAccent, size: 22),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  'تم اكتشاف ${drafts.length} عمليات بنكية دفعة واحدة!',
+                                  style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 15),
+                                ),
+                                Text(
+                                  'المحدد: $selectedCount عمليات | الإجمالي: ${totalSelectedAmt.toStringAsFixed(2)} ر.س',
+                                  style: const TextStyle(color: Colors.white70, fontSize: 11.5),
+                                ),
+                              ],
+                            ),
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.close, color: Colors.white),
+                            onPressed: () => Navigator.pop(ctx),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Expanded(
+                      child: ListView.builder(
+                        controller: scrollController,
+                        padding: const EdgeInsets.all(12),
+                        itemCount: drafts.length,
+                        itemBuilder: (context, idx) {
+                          final item = drafts[idx];
+                          final isRefund = item.movementType == 'استرداد_بطاقة';
+                          final isIncome = item.movementType == 'دخل';
+
+                          return Card(
+                            margin: const EdgeInsets.only(bottom: 10),
+                            elevation: 1.5,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(10),
+                              side: BorderSide(
+                                color: item.selected ? const Color(0xFF0F4C81).withOpacity(0.4) : Colors.grey.shade300,
+                              ),
+                            ),
+                            child: Padding(
+                              padding: const EdgeInsets.all(10),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    children: [
+                                      Checkbox(
+                                        value: item.selected,
+                                        activeColor: const Color(0xFF0F4C81),
+                                        onChanged: (v) => setModalState(() => item.selected = v ?? true),
+                                      ),
+                                      Expanded(
+                                        child: TextFormField(
+                                          initialValue: item.description,
+                                          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13.5, color: Colors.black87),
+                                          decoration: const InputDecoration(
+                                            isDense: true,
+                                            labelText: 'البيان / المتجر',
+                                            border: OutlineInputBorder(),
+                                            contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+                                          ),
+                                          onChanged: (val) => item.description = val,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                                        decoration: BoxDecoration(
+                                          color: isRefund
+                                              ? Colors.green.shade50
+                                              : (isIncome ? Colors.teal.shade50 : Colors.red.shade50),
+                                          borderRadius: BorderRadius.circular(6),
+                                        ),
+                                        child: Text(
+                                          '${item.amount} ر.س',
+                                          style: TextStyle(
+                                            fontWeight: FontWeight.bold,
+                                            fontSize: 13,
+                                            color: isRefund
+                                                ? Colors.green.shade800
+                                                : (isIncome ? Colors.teal.shade800 : Colors.red.shade800),
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 8),
+                                  Row(
+                                    children: [
+                                      Expanded(
+                                        flex: 4,
+                                        child: DropdownButtonFormField<String>(
+                                          value: item.movementType,
+                                          isExpanded: true,
+                                          decoration: const InputDecoration(
+                                            isDense: true,
+                                            labelText: 'النوع',
+                                            border: OutlineInputBorder(),
+                                            contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+                                          ),
+                                          style: const TextStyle(fontSize: 11.5, color: Colors.black87),
+                                          items: _movementTypes
+                                              .map((t) => DropdownMenuItem(value: t['value'], child: Text(t['label']!, overflow: TextOverflow.ellipsis)))
+                                              .toList(),
+                                          onChanged: (val) {
+                                            if (val != null) {
+                                              setModalState(() {
+                                                item.movementType = val;
+                                                if (val == 'دين_على_الغير' || val == 'استرداد_بطاقة') {
+                                                  item.categoryId = null;
+                                                }
+                                              });
+                                            }
+                                          },
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      if (item.movementType != 'دين_على_الغير' && item.movementType != 'استرداد_بطاقة')
+                                        Expanded(
+                                          flex: 6,
+                                          child: DropdownButtonFormField<String>(
+                                            value: item.categoryId,
+                                            isExpanded: true,
+                                            decoration: const InputDecoration(
+                                              isDense: true,
+                                              labelText: 'البند الرئيسي',
+                                              border: OutlineInputBorder(),
+                                              contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+                                            ),
+                                            hint: const Text('اختر البند...', style: TextStyle(fontSize: 11)),
+                                            style: const TextStyle(fontSize: 11.5, color: Colors.black87),
+                                            items: widget.categories
+                                                .map((c) => DropdownMenuItem(value: c['id'], child: Text(c['name'] ?? '', overflow: TextOverflow.ellipsis)))
+                                                .toList(),
+                                            onChanged: (val) => setModalState(() => item.categoryId = val),
+                                          ),
+                                        )
+                                      else
+                                        Expanded(
+                                          flex: 6,
+                                          child: Text(
+                                            item.movementType == 'استرداد_بطاقة' ? 'يُخصم من رصيد البطاقة تلقائياً' : 'ذمة خارج الميزانية',
+                                            style: TextStyle(fontSize: 11, color: Colors.blueGrey.shade700, fontWeight: FontWeight.bold),
+                                          ),
+                                        ),
+                                    ],
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                    Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: const BoxDecoration(
+                        color: Colors.white,
+                        boxShadow: [BoxShadow(color: Colors.black12, blurRadius: 4, offset: Offset(0, -2))],
+                      ),
+                      child: SafeArea(
+                        top: false,
+                        child: SizedBox(
+                          width: double.infinity,
+                          height: 46,
+                          child: ElevatedButton.icon(
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: Colors.teal.shade700,
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                            ),
+                            icon: const Icon(Icons.done_all, color: Colors.white),
+                            label: Text(
+                              'اعتماد وحفظ ($selectedCount) عمليات دفعة واحدة',
+                              style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 15),
+                            ),
+                            onPressed: selectedCount == 0
+                                ? null
+                                : () async {
+                                    final dateStr = DateFormat('yyyy-MM-dd').format(_selectedDate);
+                                    final payloads = <Map<String, dynamic>>[];
+
+                                    for (final d in drafts.where((e) => e.selected && e.amount > 0)) {
+                                      final bypass = (d.movementType == 'دين_على_الغير' || d.movementType == 'استرداد_بطاقة');
+                                      payloads.add({
+                                        "date": dateStr,
+                                        "amount": d.amount,
+                                        "type": d.movementType,
+                                        "payment_method": d.paymentMethod,
+                                        "account_id": d.accountId ?? (widget.accounts.isNotEmpty ? widget.accounts.first['id'] : ""),
+                                        "card_id": d.cardId ?? "",
+                                        "description": d.description.trim(),
+                                        "category_id": bypass ? "" : (d.categoryId ?? ""),
+                                        "temp_map_id": "",
+                                        "temp_subcat_id": "",
+                                        "user": "${widget.currentUser} (تطبيق - دفعة)"
+                                      });
+                                    }
+
+                                    await OfflineManager.enqueueAll(payloads);
+                                    if (!mounted) return;
+                                    Navigator.pop(ctx);
+                                    await widget.onBatchQueued();
+
+                                    if (!mounted) return;
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      SnackBar(
+                                        backgroundColor: Colors.teal,
+                                        content: Text(
+                                          widget.rapidBatchMode
+                                              ? 'تمت إضافة ${payloads.length} عمليات إلى قائمة التجميع بنجاح!'
+                                              : 'تم اعتماد ${payloads.length} عمليات وجاري إرسالها دفعة واحدة...',
+                                        ),
+                                      ),
+                                    );
+                                  },
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                );
+              },
+            );
+          },
+        );
+      },
+    );
+  }
+
+  /// حفظ فوري بدون تجميد الشاشة (Optimistic Instant Queue)
+  Future<void> _submitDataInstant() async {
     final amt = double.tryParse(_amountController.text);
     if (amt == null || amt <= 0) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('يرجى تحديد المبلغ أولاً')));
       return;
     }
-
-    setState(() => _isSaving = true);
 
     final bool bypassBudget = (_movementType == 'دين_على_الغير' || _movementType == 'استرداد_بطاقة');
 
@@ -1336,53 +1790,31 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
       "user": "${widget.currentUser} (تطبيق)"
     };
 
-    try {
-      final uri = Uri.parse(kBackendUrl).replace(queryParameters: {
-        'action': 'saveTransaction',
-        'payload': json.encode(payload),
-      });
+    // 1. الإضافة الفورية للطابور المحلي (أقل من 0.05 ثانية)
+    await OfflineManager.enqueue(payload);
 
-      final res = await http.get(uri).timeout(const Duration(seconds: 8));
-      final data = json.decode(res.body);
-
-      if (data['ok'] == true) {
-        if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(backgroundColor: Colors.teal, content: Text('تم تسجيل الحركة وإرسال الإشعار البريدي بنجاح!')),
-        );
-        _amountController.clear();
-        _notesController.clear();
-        widget.onSuccess();
-      } else {
-        throw Exception(data['error']);
-      }
-    } on SocketException catch (_) {
-      await OfflineManager.enqueue(payload);
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          backgroundColor: Colors.orange,
-          content: Text('لا يوجد اتصال بالإنترنت. تم حفظ الحركة محلياً وستُرسل تلقائياً فور توفر الشبكة 💾'),
-        ),
-      );
+    // 2. تفريغ الحقول فوراً لتكون الشاشة جاهزة للرسالة التالية في نفس اللحظة!
+    setState(() {
       _amountController.clear();
       _notesController.clear();
-      widget.onOfflineSaved();
-    } catch (e) {
-      await OfflineManager.enqueue(payload);
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          backgroundColor: Colors.orange,
-          content: Text('تعذر الوصول للسيرفر حالياً. تم حفظ الحركة في قائمة الانتظار للمزامنة 💾'),
+    });
+
+    // 3. إخطار الشاشة الرئيسية لتحديث العداد أو بدء المزامنة الصامتة
+    widget.onQueued();
+
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).clearSnackBars();
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        duration: const Duration(milliseconds: 1400),
+        backgroundColor: widget.rapidBatchMode ? const Color(0xFF0F4C81) : Colors.teal,
+        content: Text(
+          widget.rapidBatchMode
+              ? '✓ أُضيفت للتجميع — الصق الرسالة التالية مباشرة!'
+              : '✓ حُفظت وجاري إرسالها في الخلفية — جاهز للتالية!',
         ),
-      );
-      _amountController.clear();
-      _notesController.clear();
-      widget.onOfflineSaved();
-    } finally {
-      if (mounted) setState(() => _isSaving = false);
-    }
+      ),
+    );
   }
 
   @override
@@ -1392,29 +1824,118 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
     final bool isRefund = (_movementType == 'استرداد_بطاقة');
 
     return SingleChildScrollView(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          OutlinedButton.icon(
-            style: OutlinedButton.styleFrom(
-              padding: const EdgeInsets.symmetric(vertical: 10),
-              side: const BorderSide(color: Color(0xFF0F4C81), width: 1.2),
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+          // شريط وضع الإدخال السريع (تجميع الحركات دون انتظار)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+            decoration: BoxDecoration(
+              color: widget.rapidBatchMode ? const Color(0xFF0F4C81).withOpacity(0.08) : Colors.white,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: widget.rapidBatchMode ? const Color(0xFF0F4C81) : const Color(0xFFCBD5E1),
+              ),
             ),
-            icon: const Icon(Icons.paste, color: Color(0xFF0F4C81), size: 18),
-            label: const Text('📋 لصق وقراءة الرسالة البنكية تلقائياً', style: TextStyle(fontWeight: FontWeight.bold, color: Color(0xFF0F4C81), fontSize: 13)),
-            onPressed: () async {
-              final data = await Clipboard.getData(Clipboard.kTextPlain);
-              if (data != null && data.text != null) {
-                _applyPastedSms(data.text!);
-              } else {
-                if (!mounted) return;
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('الحافظة فارغة، انسخ نص رسالة البنك أولاً')),
-                );
-              }
-            },
+            child: Row(
+              children: [
+                Icon(
+                  Icons.bolt,
+                  color: widget.rapidBatchMode ? const Color(0xFF0F4C81) : Colors.amber.shade700,
+                  size: 20,
+                ),
+                const SizedBox(width: 6),
+                const Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'وضع التجميع السريع (لصق متتالي)',
+                        style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold, color: Color(0xFF0F4C81)),
+                      ),
+                      Text(
+                        'يجمّع الرسائل دون إرسال فوري لترسلها دفعة واحدة',
+                        style: TextStyle(fontSize: 10.5, color: Colors.black54),
+                      ),
+                    ],
+                  ),
+                ),
+                Switch(
+                  value: widget.rapidBatchMode,
+                  activeColor: const Color(0xFF0F4C81),
+                  onChanged: widget.onToggleRapidMode,
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
+
+          // أزرار اللصق الذكي (مفرد + متعدد)
+          Row(
+            children: [
+              Expanded(
+                flex: 6,
+                child: OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
+                    side: const BorderSide(color: Color(0xFF0F4C81), width: 1.2),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                  ),
+                  icon: const Icon(Icons.paste, color: Color(0xFF0F4C81), size: 18),
+                  label: const Text(
+                    'لصق رسالة بنكية',
+                    style: TextStyle(fontWeight: FontWeight.bold, color: Color(0xFF0F4C81), fontSize: 12.5),
+                  ),
+                  onPressed: () async {
+                    final data = await Clipboard.getData(Clipboard.kTextPlain);
+                    if (data != null && data.text != null) {
+                      _applyPastedSms(data.text!);
+                    } else {
+                      if (!mounted) return;
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('الحافظة فارغة، انسخ نص رسالة البنك أولاً')),
+                      );
+                    }
+                  },
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                flex: 5,
+                child: ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFF007A78),
+                    padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                  ),
+                  icon: const Icon(Icons.dynamic_feed, color: Colors.white, size: 18),
+                  label: const Text(
+                    'لصق دفعة رسائل',
+                    style: TextStyle(fontWeight: FontWeight.bold, color: Colors.white, fontSize: 12),
+                  ),
+                  onPressed: () async {
+                    final data = await Clipboard.getData(Clipboard.kTextPlain);
+                    if (data == null || data.text == null || data.text!.trim().isEmpty) {
+                      if (!mounted) return;
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('انسخ عدة رسائل بنكية معاً أولاً ثم اضغط هنا')),
+                      );
+                      return;
+                    }
+                    final results = BankSmsGovernanceParser.parseBatch(data.text!);
+                    if (results.isEmpty) {
+                      if (!mounted) return;
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('لم يتم العثور على مبالغ بنكية واضحة في النص المنسوخ')),
+                      );
+                      return;
+                    }
+                    _openBulkSmsModal(results, data.text!);
+                  },
+                ),
+              ),
+            ],
           ),
           const SizedBox(height: 12),
 
@@ -1663,7 +2184,7 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
               hintStyle: const TextStyle(fontSize: 12, color: Colors.black38),
             ),
           ),
-          const SizedBox(height: 20),
+          const SizedBox(height: 18),
 
           ElevatedButton.icon(
             style: ElevatedButton.styleFrom(
@@ -1674,21 +2195,19 @@ class _TransactionEntryScreenState extends State<TransactionEntryScreen> {
               elevation: 2,
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
             ),
-            icon: _isSaving
-                ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
-                : const Icon(Icons.check, color: Colors.white),
+            icon: Icon(widget.rapidBatchMode ? Icons.add_to_queue : Icons.check, color: Colors.white),
             label: Text(
-              _isSaving
-                  ? 'جاري الحفظ...'
+              widget.rapidBatchMode
+                  ? 'إضافة للتجميع والمتابعة فوراً'
                   : (isRefund
                       ? 'حفظ كـ (استرداد / كاش باك)'
                       : (isDebt ? 'حفظ الحركة كـ (دين / ذمة)' : 'حفظ الحركة المالية')),
               style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Colors.white),
             ),
-            onPressed: _isSaving ? null : _submitData,
+            onPressed: _submitDataInstant,
           ),
 
-          const SizedBox(height: 24),
+          const SizedBox(height: 22),
           Center(
             child: Column(
               mainAxisSize: MainAxisSize.min,
